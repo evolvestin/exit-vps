@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Read-only host audit for the exit VPS installer."""
+"""Read-only safety and resource preflight for a personal exit VPS."""
 import argparse
 import ipaddress
 import json
 import os
 from pathlib import Path
 import shutil
-import socket
-import ssl
 import subprocess
 import sys
-from urllib.parse import urlsplit
 
 STATE = Path('/etc/exit-vps')
+MANAGED_NGINX = Path('/etc/nginx/conf.d/exit-vps.conf')
 
 
-def run(args, timeout=10):
+def run(args, timeout=12):
     try:
         return subprocess.run(args, check=False, capture_output=True, text=True,
                               timeout=timeout)
@@ -23,89 +21,67 @@ def run(args, timeout=10):
         return None
 
 
-def is_active(unit):
-    result = run(['systemctl', 'is-active', '--quiet', unit])
-    return result is not None and result.returncode == 0
-
-
-def local_port(endpoint):
+def port_of(endpoint):
     try:
-        return int(endpoint.rsplit(':', 1)[1])
+        return int(endpoint.rsplit(':', 1)[1].rstrip(']'))
     except (IndexError, ValueError):
         return None
 
 
-def listener_report():
+def listeners():
     result = run(['ss', '-H', '-lntup'])
     if result is None or result.returncode:
-        return [], ['ss is unavailable; cannot audit listeners']
-    listeners = []
-    errors = []
+        return [], ['ss is unavailable; cannot inspect listening sockets']
+    rows = []
     for line in result.stdout.splitlines():
         fields = line.split()
-        if len(fields) < 5:
-            continue
-        listeners.append((fields[0], local_port(fields[4]), line.strip()))
-    return listeners, errors
+        if len(fields) >= 5:
+            rows.append((fields[0], port_of(fields[4]), fields[4], line.strip()))
+    return rows, []
 
 
-def docker_report():
+def docker_ports():
     if not shutil.which('docker'):
         return [], []
     result = run(['docker', 'ps', '-q'], timeout=15)
     if result is None or result.returncode:
         return [], ['Docker is installed but its daemon could not be queried']
-    containers, errors = [], []
+    rows, errors = [], []
     for ident in filter(None, result.stdout.splitlines()):
         inspected = run(['docker', 'inspect', ident], timeout=15)
         if inspected is None or inspected.returncode:
             errors.append('Could not inspect a running Docker container')
             continue
         try:
-            row = json.loads(inspected.stdout)[0]
+            container = json.loads(inspected.stdout)[0]
         except (ValueError, IndexError, TypeError):
             errors.append('Docker returned unreadable container metadata')
             continue
-        ports = []
-        for container_port, bindings in (row.get('NetworkSettings', {}).get('Ports') or {}).items():
+        mappings = []
+        for target, bindings in (container.get('NetworkSettings', {}).get('Ports') or {}).items():
             for binding in bindings or []:
                 host_port = int(binding.get('HostPort', 0) or 0)
                 if host_port:
-                    ports.append((host_port, f"{binding.get('HostIp', '*')}:{host_port}->{container_port}"))
-        containers.append((row.get('Name', ident).lstrip('/'), ports))
-    return containers, errors
-
-
-def target_tls_ok(target, server_name):
-    try:
-        parsed = urlsplit('//' + target)
-        host, port = parsed.hostname, parsed.port
-        if not host or not port or parsed.path or parsed.query or parsed.fragment:
-            return False, 'REALITY target must be HOST:PORT'
-        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        last_error = 'no usable address'
-        for family, socktype, proto, _canon, addr in addresses:
-            try:
-                with socket.socket(family, socktype, proto) as raw:
-                    raw.settimeout(5)
-                    raw.connect(addr)
-                    with ssl.create_default_context().wrap_socket(raw, server_hostname=server_name):
-                        return True, f'TLS to {host}:{port} with SNI {server_name} succeeded'
-            except (OSError, ssl.SSLError) as exc:
-                last_error = type(exc).__name__
-        return False, f'TLS target is unreachable or certificate validation failed ({last_error})'
-    except (OSError, ValueError) as exc:
-        return False, f'TLS target validation failed ({type(exc).__name__})'
+                    mappings.append((host_port, f"{binding.get('HostIp', '*')}:{host_port}->{target}"))
+        rows.append((container.get('Name', ident).lstrip('/'), mappings))
+    return rows, errors
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--address', required=True)
-    parser.add_argument('--server-name', required=True)
-    parser.add_argument('--reality-target', required=True)
-    parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--server-name')  # accepted for old invocations; the managed client uses the IP.
+    parser.add_argument('--reality-target')  # accepted for old invocations; fallback is loopback nginx.
+    parser.add_argument('--port', type=int, default=443)
     args = parser.parse_args()
     errors = []
+
+    try:
+        address = ipaddress.ip_address(args.address)
+        if address.version != 4 or not address.is_global:
+            errors.append('a public IPv4 address is required for the automatically issued IP certificate')
+    except ValueError:
+        errors.append('server address must be a public IPv4 address')
 
     os_release = {}
     try:
@@ -116,16 +92,15 @@ def main():
     except OSError:
         errors.append('/etc/os-release is missing')
     os_id, version = os_release.get('ID', ''), os_release.get('VERSION_ID', '')
-    supported_os = {'ubuntu': {'24.04', '26.04'}, 'debian': {'12', '13'}}
-    if version not in supported_os.get(os_id, set()):
+    supported_versions = ({'24.04', '26.04'} if os_id == 'ubuntu' else
+                          {'12', '13'} if os_id == 'debian' else set())
+    if version not in supported_versions:
         errors.append(f'unsupported OS: {os_id or "unknown"} {version}')
-    print(f'OS: {os_release.get("PRETTY_NAME", "unknown")}')
+    print(f"OS: {os_release.get('PRETTY_NAME', 'unknown')}")
 
     arch = os.uname().machine
     if arch not in {'x86_64', 'aarch64', 'arm64'}:
         errors.append(f'unsupported architecture: {arch}')
-    print(f'Architecture: {arch}')
-
     disk_free = shutil.disk_usage('/').free
     if disk_free < 1024 ** 3:
         errors.append(f'root filesystem has only {disk_free // 1024**2} MiB free; need 1024 MiB')
@@ -139,7 +114,7 @@ def main():
         pass
     if mem_kib < 512 * 1024:
         errors.append(f'RAM is only {mem_kib // 1024} MiB; need 512 MiB')
-    print(f'Resources: {disk_free // 1024**2} MiB free disk, {mem_kib // 1024} MiB RAM')
+    print(f'Resources: {disk_free // 1024**2} MiB free disk, {mem_kib // 1024} MiB RAM, {arch}')
 
     if not shutil.which('systemctl'):
         errors.append('systemd/systemctl is required')
@@ -148,115 +123,97 @@ def main():
                         '--no-legend', '--no-pager'])
         if services is None or services.returncode:
             errors.append('could not enumerate active systemd services')
-            names = []
         else:
-            names = [line.split()[0] for line in services.stdout.splitlines() if line.split()]
-        print('Active systemd services: ' + (', '.join(names) if names else 'none reported'))
-
-    listeners, listener_errors = listener_report()
-    errors.extend(listener_errors)
-    print('Listening sockets:')
-    for _proto, _port, line in listeners:
-        print('  ' + line)
-    if not listeners:
-        print('  none')
-
-    containers, docker_errors = docker_report()
-    errors.extend(docker_errors)
-    if shutil.which('docker'):
-        print('Running Docker containers:')
-        for name, ports in containers:
-            maps = ', '.join(text for _port, text in ports) or 'no published ports'
-            print(f'  {name}: {maps}')
-        if not containers:
-            print('  none')
+            active = [line.split()[0] for line in services.stdout.splitlines() if line.split()]
+            print('Active systemd services: ' + (', '.join(active) if active else 'none reported'))
 
     managed_path = STATE / 'provision.json'
-    managed = None
-    if managed_path.exists():
-        try:
-            managed = json.loads(managed_path.read_text())
-        except (OSError, ValueError):
-            errors.append('managed state is unreadable; refusing to change the host')
-    xui_running = is_active('x-ui')
-    xray_running = False
     try:
-        for proc in Path('/proc').iterdir():
-            if not proc.name.isdigit():
-                continue
-            try:
-                comm = (proc / 'comm').read_text().strip()
-            except OSError:
-                continue
-            if comm == 'xray' or comm.startswith('xray-linux-'):
-                xray_running = True
-                break
-    except OSError:
-        errors.append('could not inspect process table for existing Xray')
+        managed = json.loads(managed_path.read_text()) if managed_path.exists() else None
+    except (OSError, ValueError):
+        managed = None
+        errors.append('managed state is unreadable; refusing to change the host')
+    if managed is not None and (managed.get('address') != args.address or managed.get('port') != args.port):
+        errors.append('requested address/port differs from managed state; refusing implicit identity changes')
     xui_present = (shutil.which('x-ui') is not None or Path('/etc/x-ui/x-ui.db').exists()
                    or Path('/usr/local/x-ui/bin/config.json').exists())
-    if (xui_running or xray_running or xui_present) and managed is None:
-        errors.append('existing unmanaged x-ui/Xray installation detected; no changes are safe')
+    xui_running = run(['systemctl', 'is-active', '--quiet', 'x-ui'])
+    xui_active = xui_running is not None and xui_running.returncode == 0
+    xray_active = False
+    for comm in Path('/proc').glob('[0-9]*/comm'):
+        try:
+            name = comm.read_text().strip()
+        except OSError:
+            continue
+        if name == 'xray' or name.startswith('xray-linux-'):
+            xray_active = True
+            break
+    if (xui_present or xui_active or xray_active) and managed is None:
+        errors.append('an unmanaged x-ui/Xray installation exists; no changes are safe')
     if managed is not None and not xui_present:
-        errors.append('managed state exists but x-ui installation is missing; refusing implicit recovery')
-    requested = {'address': args.address, 'server_name': args.server_name,
-                 'reality_target': args.reality_target, 'port': args.port,
-                 'protocol': 'vless', 'network': 'tcp', 'security': 'reality'}
-    if managed is not None and managed != requested:
-        errors.append('requested endpoint differs from managed state; refusing implicit identity changes')
-    print(f'x-ui active: {xui_running}; Xray process active: {xray_running}; managed state: {managed is not None}')
+        errors.append('managed state exists but x-ui installation is missing')
+    print(f'x-ui installed/active: {xui_present}/{xui_active}; managed exit state: {managed is not None}')
 
-    subscription_port = 2096
-    if args.port == subscription_port:
-        errors.append(f'TCP/{subscription_port} is reserved for the local 3x-ui subscription listener')
-    subscription_docker_conflicts = [(name, text) for name, ports in containers for port, text in ports
-                                     if port == subscription_port]
-    subscription_listeners = [line for proto, port, line in listeners
-                              if proto == 'tcp' and port == subscription_port]
-    managed_subscription_listener = (managed is not None and xui_present and
-                                     all('users:(("x-ui"' in line for line in subscription_listeners))
-    if subscription_docker_conflicts or (subscription_listeners and not managed_subscription_listener):
-        errors.append(f'TCP/{subscription_port} is occupied; cannot safely bind the local subscription listener')
-    docker_conflicts = [(name, text) for name, ports in containers for port, text in ports
-                        if port == args.port]
-    listener_conflicts = [line for proto, port, line in listeners if proto == 'tcp' and port == args.port]
-    if (listener_conflicts or docker_conflicts) and managed is None:
-        errors.append(f'TCP/{args.port} is already occupied')
-    if listener_conflicts:
-        print(f'TCP/{args.port} listeners: ' + ' | '.join(listener_conflicts))
-    if docker_conflicts:
-        print(f'TCP/{args.port} Docker bindings: ' + ' | '.join(text for _name, text in docker_conflicts))
+    managed_nginx = (MANAGED_NGINX.is_file() and
+                     '127.0.0.1:8443' in MANAGED_NGINX.read_text(errors='ignore'))
+    if shutil.which('nginx') and not managed_nginx:
+        errors.append('an unmanaged Nginx installation exists; refusing to replace its configuration')
 
-    try:
-        ipaddress.ip_address(args.address)
-    except ValueError:
-        host = args.address.rstrip('.')
-        labels = host.split('.')
-        valid_hostname = (len(host) <= 253 and all(
-            0 < len(label) <= 63 and label[0].isalnum() and label[-1].isalnum()
-            and all(ch.isalnum() or ch == '-' for ch in label) for label in labels))
-        if not valid_hostname:
-            errors.append('server address must be an IP address or DNS name')
-    if not args.server_name or any(ch.isspace() for ch in args.server_name):
-        errors.append('invalid SNI server name')
-    tls_ok, tls_detail = target_tls_ok(args.reality_target, args.server_name)
-    print('REALITY target: ' + tls_detail)
-    if not tls_ok:
-        errors.append(tls_detail)
+    sockets, socket_errors = listeners()
+    errors.extend(socket_errors)
+    for _proto, _port, _endpoint, line in sockets:
+        print('LISTEN ' + line)
+    containers, docker_errors = docker_ports()
+    errors.extend(docker_errors)
+    for name, mappings in containers:
+        for port, mapping in mappings:
+            print(f'DOCKER {name}: {mapping}')
 
+    # TCP/443 belongs to the managed Xray inbound, TCP/80 is the ACME webroot,
+    # and 127.0.0.1:8443 is the local placeholder TLS target.
+    for required_port in {80, 8443}:
+        current = [(proto, endpoint, line) for proto, port, endpoint, line in sockets
+                   if proto == 'tcp' and port == required_port]
+        docker_current = [(name, mapping) for name, ports in containers for port, mapping in ports
+                          if port == required_port]
+        if required_port == 80 and managed_nginx:
+            current = [(proto, endpoint, line) for proto, endpoint, line in current
+                       if 'nginx' not in line]
+        elif required_port == 8443 and managed_nginx:
+            current = [(proto, endpoint, line) for proto, endpoint, line in current
+                       if endpoint.startswith('127.0.0.1:8443') and 'nginx' in line]
+        if current or docker_current:
+            errors.append(f'TCP/{required_port} is occupied by an unmanaged listener/container')
+    sub = [(proto, endpoint, line) for proto, port, endpoint, line in sockets
+           if proto == 'tcp' and port == 2096]
+    if any('x-ui' not in line or not endpoint.startswith('127.0.0.1:') for _p, endpoint, line in sub):
+        errors.append('TCP/2096 is occupied by a non-loopback or unmanaged service')
+    if args.port == 2096 or not 1 <= args.port <= 65535:
+        errors.append('the Xray inbound port is invalid or reserved for subscriptions')
+    selected = [(proto, endpoint, line) for proto, port, endpoint, line in sockets
+                if proto == 'tcp' and port == args.port]
+    docker_selected = [(name, mapping) for name, ports in containers for port, mapping in ports
+                       if port == args.port]
+    if docker_selected:
+        errors.append(f'TCP/{args.port} is published by a Docker container; refusing to take the port')
+    if selected and managed is None:
+        errors.append(f'TCP/{args.port} is occupied')
+    elif selected and not all('xray' in line.lower() for _proto, _endpoint, line in selected):
+        errors.append(f'TCP/{args.port} is not owned only by the managed Xray inbound')
+
+    if shutil.which('certbot') and not managed_path.exists():
+        errors.append('Certbot is already installed without exit-vps state; refusing to alter its renewal setup')
     if shutil.which('ufw'):
         firewall = run(['ufw', 'status'])
-        print('UFW: ' + (firewall.stdout.strip().splitlines()[0] if firewall and firewall.stdout.strip() else 'status unavailable'))
-    else:
-        print('UFW: not installed')
-    print(f'Provider firewall: cannot be inspected from this VPS; TCP/{args.port} must be allowed there.')
+        print('UFW: ' + (firewall.stdout.strip().splitlines()[0] if firewall and firewall.stdout.strip() else 'unavailable'))
+    print('Provider firewall: inbound TCP/80 (certificate validation) and TCP/443 (VLESS/REALITY) must be allowed.')
 
     if errors:
-        print('Preflight failed; no packages, firewall rules, files, or services were changed:', file=sys.stderr)
+        print('Preflight failed; no packages, files, firewall rules or services were changed:', file=sys.stderr)
         for error in errors:
             print('  - ' + error, file=sys.stderr)
         return 1
-    print('Preflight passed; no existing service was stopped or restarted.')
+    print('Preflight passed; unrelated containers and services will not be stopped or restarted.')
     return 0
 
 

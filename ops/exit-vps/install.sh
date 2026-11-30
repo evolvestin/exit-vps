@@ -5,40 +5,198 @@ umask 077
 VERSION="v3.10.2"
 CHECK=0
 ADDRESS=""
-SERVER_NAME=""
-TARGET=""
 PORT=443
 while (($#)); do
   case "$1" in
     --check) CHECK=1; shift ;;
     --address) ADDRESS="${2:-}"; shift 2 ;;
-    --server-name) SERVER_NAME="${2:-}"; shift 2 ;;
-    --reality-target) TARGET="${2:-}"; shift 2 ;;
     --port) PORT="${2:-}"; shift 2 ;;
-    -h|--help)
-      echo "usage: $0 [--check] --address HOST --server-name SNI --reality-target HOST:PORT [--port PORT]"
-      exit 0 ;;
+    -h|--help) echo "usage: $0 [--check] --address PUBLIC_IPV4 [--port PORT]"; exit 0 ;;
     *) echo "ERROR: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 [[ $EUID -eq 0 ]] || { echo "ERROR: run as root" >&2; exit 1; }
-[[ -n "$ADDRESS" && -n "$SERVER_NAME" && -n "$TARGET" ]] || { echo "ERROR: address, server-name and reality-target are required" >&2; exit 2; }
+[[ -n "$ADDRESS" ]] || { echo "ERROR: --address is required" >&2; exit 2; }
 [[ "$PORT" =~ ^[0-9]+$ ]] && ((PORT >= 1 && PORT <= 65535)) || { echo "ERROR: invalid port" >&2; exit 1; }
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 PROVISIONER="$SCRIPT_DIR/provision.py"
 PREFLIGHT="$SCRIPT_DIR/preflight.py"
-[[ -f "$PROVISIONER" ]] || { echo "ERROR: provision.py is missing" >&2; exit 1; }
-[[ -f "$PREFLIGHT" ]] || { echo "ERROR: preflight.py is missing" >&2; exit 1; }
-preflight_args=(--address "$ADDRESS" --server-name "$SERVER_NAME" --reality-target "$TARGET" --port "$PORT")
-python3 "$PREFLIGHT" "${preflight_args[@]}"
+PAGE="$SCRIPT_DIR/placeholder.html"
+NODE_NAME_FILE="$SCRIPT_DIR/../../node-name.txt"
+for required in "$PROVISIONER" "$PREFLIGHT" "$PAGE" "$NODE_NAME_FILE"; do
+  [[ -f "$required" ]] || { echo "ERROR: required installer file missing: $required" >&2; exit 1; }
+done
+python3 "$PREFLIGHT" --address "$ADDRESS" --port "$PORT"
 if [[ $CHECK -eq 1 ]]; then
-  echo "Preflight mode complete; no packages, firewall, files, or services were changed."
+  echo "Read-only preflight complete; installation will issue a short-lived IP certificate and configure the local placeholder fallback."
   exit 0
 fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl openssl python3
+if ! command -v nginx >/dev/null 2>&1; then
+  systemctl mask --runtime nginx.service >/dev/null 2>&1 || true
+  apt-get install -y -qq ca-certificates curl openssl python3 nginx snapd
+  systemctl unmask --runtime nginx.service >/dev/null 2>&1 || true
+else
+  apt-get install -y -qq ca-certificates curl openssl python3 snapd
+fi
+
+node_name="$(tr -d '\r\n' < "$NODE_NAME_FILE")"
+[[ -n "$node_name" && "$node_name" =~ ^[A-Za-z0-9._[:space:]-]+$ ]] ||
+  { echo "ERROR: node-name.txt must contain a short plain-text name" >&2; exit 1; }
+state=/etc/exit-vps
+webroot=/var/lib/exit-vps/acme-webroot
+web=/var/www/exit-vps
+install -d -m 700 "$state"
+install -d -m 755 "$webroot/.well-known/acme-challenge" "$web"
+if [[ ! -s "$state/location.txt" ]]; then
+  country="$(curl --fail --silent --show-error --location --max-time 10 \
+    "https://ipapi.co/${ADDRESS}/country_name/" | tr -d '\r\n')" ||
+    { echo "ERROR: could not determine server country from its IP" >&2; exit 1; }
+  [[ -n "$country" && "$country" =~ ^[[:alpha:]][[:alpha:][:space:]-]{1,48}$ ]] ||
+    { echo "ERROR: IP country lookup returned an invalid country" >&2; exit 1; }
+  printf '%s\n' "$country" > "$state/location.txt"
+  chmod 600 "$state/location.txt"
+fi
+country="$(tr -d '\r\n' < "$state/location.txt")"
+[[ -n "$country" && "$country" =~ ^[[:alpha:]][[:alpha:][:space:]-]{1,48}$ ]] ||
+  { echo "ERROR: saved server country is invalid" >&2; exit 1; }
+python3 - "$PAGE" "$web/index.html" "$node_name" "$country" "$ADDRESS" <<'PY'
+from pathlib import Path
+import sys
+source, target, name, country, address = sys.argv[1:]
+text = Path(source).read_text(encoding='utf-8')
+for token, value in {'@@NODE_NAME@@': name, '@@COUNTRY@@': country,
+                     '@@SERVER_IP@@': address}.items():
+    text = text.replace(token, value)
+if '@@' in text:
+    raise SystemExit('ERROR: placeholder template has unexpanded fields')
+Path(target).write_text(text, encoding='utf-8')
+PY
+chmod 644 "$web/index.html"
+
+if [[ -L /etc/nginx/sites-enabled/default ]] &&
+   [[ "$(readlink -f /etc/nginx/sites-enabled/default)" == "/etc/nginx/sites-available/default" ]]; then
+  rm -- /etc/nginx/sites-enabled/default
+fi
+if [[ -e /etc/nginx/sites-enabled/default ]]; then
+  echo "ERROR: unexpected Nginx default site; refusing to replace it" >&2
+  exit 1
+fi
+nginx_conf=/etc/nginx/conf.d/exit-vps.conf
+cat > "$nginx_conf" <<'NGINX'
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/exit-vps/acme-webroot;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}
+NGINX
+chmod 644 "$nginx_conf"
+nginx -t
+systemctl enable --now nginx
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+  ufw allow 80/tcp comment "Exit VPS ACME validation" >/dev/null
+  ufw allow "$PORT/tcp" comment "Exit VPS VLESS inbound" >/dev/null
+fi
+
+systemctl enable --now snapd.socket
+for _ in {1..30}; do snap version >/dev/null 2>&1 && break; sleep 1; done
+if ! snap list certbot >/dev/null 2>&1; then snap install certbot --classic; fi
+ln -sf /snap/bin/certbot /usr/local/bin/certbot
+cert_version="$(certbot --version 2>&1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)"
+[[ -n "$cert_version" ]] || { echo "ERROR: could not determine Certbot version" >&2; exit 1; }
+python3 - "$cert_version" <<'PY'
+import sys
+if tuple(int(p) for p in sys.argv[1].split('.')) < (5, 4):
+    raise SystemExit('ERROR: Certbot 5.4+ is required for automatic IP certificates')
+PY
+
+install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
+cat > /usr/local/sbin/exit-vps-cert-deploy <<'HOOK'
+#!/bin/sh
+set -eu
+/usr/sbin/nginx -t
+/usr/bin/systemctl reload nginx
+HOOK
+chmod 755 /usr/local/sbin/exit-vps-cert-deploy
+ln -sf /usr/local/sbin/exit-vps-cert-deploy /etc/letsencrypt/renewal-hooks/deploy/50-exit-vps-nginx
+cert_dir="/etc/letsencrypt/live/$ADDRESS"
+if [[ ! -s "$cert_dir/fullchain.pem" || ! -s "$cert_dir/privkey.pem" ]]; then
+  certbot certonly --non-interactive --agree-tos --register-unsafely-without-email \
+    --webroot --webroot-path "$webroot" --ip-address "$ADDRESS" \
+    --preferred-profile shortlived --cert-name "$ADDRESS"
+fi
+openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkip "$ADDRESS" >/dev/null ||
+  { echo "ERROR: issued certificate does not contain the VPS IP address" >&2; exit 1; }
+
+if systemctl list-unit-files snap.certbot.renew.timer --no-legend 2>/dev/null | grep -q snap.certbot.renew.timer; then
+  systemctl enable --now snap.certbot.renew.timer
+else
+  cat > /etc/systemd/system/exit-vps-cert-renew.service <<'UNIT'
+[Unit]
+Description=Renew the exit VPS IP certificate
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/snap/bin/certbot renew --quiet
+UNIT
+  cat > /etc/systemd/system/exit-vps-cert-renew.timer <<'UNIT'
+[Unit]
+Description=Check exit VPS certificate renewal twice daily
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=12h
+RandomizedDelaySec=30min
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now exit-vps-cert-renew.timer
+fi
+
+cat > "$nginx_conf" <<'NGINX'
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/exit-vps/acme-webroot;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / { return 301 https://$host$request_uri; }
+}
+server {
+    listen 127.0.0.1:8443 ssl default_server;
+    server_name _;
+    ssl_certificate /etc/letsencrypt/live/@@ADDRESS@@/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/@@ADDRESS@@/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    root /var/www/exit-vps;
+    index index.html;
+    location / { try_files $uri $uri/ =404; }
+}
+NGINX
+sed -i "s/@@ADDRESS@@/$ADDRESS/g" "$nginx_conf"
+nginx -t
+systemctl reload nginx
+systemctl enable --now nginx
+systemctl is-active --quiet nginx || { echo "ERROR: Nginx is not active" >&2; exit 1; }
+local_page="$(curl --fail --silent --show-error --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
+grep -qF "$country" <<<"$local_page" || { echo "ERROR: local fallback page misses the detected country" >&2; exit 1; }
+grep -qF "$node_name" <<<"$local_page" || { echo "ERROR: local fallback page misses the configured node name" >&2; exit 1; }
+grep -qF "fetch('https://api.ipify.org?format=json')" <<<"$local_page" ||
+  { echo "ERROR: Moscow placeholder visitor-IP lookup is missing" >&2; exit 1; }
+
 if ! command -v x-ui >/dev/null 2>&1; then
   work=/run/exit-vps-installer
   install -d -m 700 "$work"
@@ -47,71 +205,63 @@ if ! command -v x-ui >/dev/null 2>&1; then
   curl --fail --silent --show-error --location \
     "https://raw.githubusercontent.com/MHSanaei/3x-ui/$VERSION/install.sh" -o "$installer"
   chmod 700 "$installer"
-python3 - "$installer" <<'PY'
-import pathlib, sys
-path = pathlib.Path(sys.argv[1])
+  python3 - "$installer" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
 text = path.read_text()
 old = 'bind_local="n"'
 if text.count(old) != 1:
-    raise SystemExit("Pinned installer changed; refusing an unsafe panel bind")
+    raise SystemExit('Pinned installer changed; refusing an unsafe panel bind')
 path.write_text(text.replace(old, 'bind_local="y"', 1))
 PY
-
   if ! XUI_SSL_MODE=none XUI_NONINTERACTIVE=1 bash "$installer" "$VERSION" >"$log" 2>&1; then
     rm -f "$installer" "$log"; rmdir "$work"
-    echo "ERROR: official installer failed; private output was discarded" >&2
+    echo "ERROR: official 3x-ui installer failed; sensitive output was discarded" >&2
     exit 1
   fi
   rm -f "$installer" "$log"; rmdir "$work"
 fi
-[[ -s /etc/x-ui/install-result.env ]] || { echo "ERROR: private 3x-ui install settings missing" >&2; exit 1; }
+[[ -s /etc/x-ui/install-result.env ]] || { echo "ERROR: 3x-ui private install settings are missing" >&2; exit 1; }
 chmod 600 /etc/x-ui/install-result.env
 xui="$(command -v x-ui)"
 . /etc/x-ui/install-result.env
-[[ "${XUI_PANEL_PORT:-}" =~ ^[0-9]+$ ]] || { echo "ERROR: 3x-ui panel port missing" >&2; exit 1; }
+[[ "${XUI_PANEL_PORT:-}" =~ ^[0-9]+$ ]] || { echo "ERROR: 3x-ui panel port is missing" >&2; exit 1; }
 "$xui" setting -listenIP 127.0.0.1 >/dev/null 2>&1
 python3 - <<'PYTHON'
 import sqlite3
 from pathlib import Path
-path = Path("/etc/x-ui/x-ui.db")
+path = Path('/etc/x-ui/x-ui.db')
 if not path.is_file():
-    raise SystemExit("ERROR: 3x-ui database missing; refusing to start public subscription listener")
+    raise SystemExit('ERROR: 3x-ui database missing; refusing to start public subscription listener')
 with sqlite3.connect(path) as db:
-    exists = db.execute("SELECT 1 FROM settings WHERE key = 'subListen' LIMIT 1").fetchone()
-    if exists:
+    row = db.execute("SELECT 1 FROM settings WHERE key = 'subListen' LIMIT 1").fetchone()
+    if row:
         db.execute("UPDATE settings SET value = '127.0.0.1' WHERE key = 'subListen'")
     else:
         db.execute("INSERT INTO settings (key, value) VALUES ('subListen', '127.0.0.1')")
     value = db.execute("SELECT value FROM settings WHERE key = 'subListen' LIMIT 1").fetchone()
     if not value or value[0] != '127.0.0.1':
-        raise SystemExit("ERROR: could not set subscription listener to loopback")
+        raise SystemExit('ERROR: could not bind subscription listener to loopback')
 PYTHON
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-  ufw allow "$PORT/tcp" comment "Exit VPS inbound" >/dev/null
-fi
-systemctl stop x-ui >/dev/null 2>&1 || true
-systemctl enable --now x-ui >/dev/null
-systemctl is-enabled --quiet x-ui || { echo "ERROR: x-ui is not enabled" >&2; exit 1; }
-systemctl is-active --quiet x-ui || { echo "ERROR: x-ui did not start" >&2; exit 1; }
-python3 "$PROVISIONER" --address "$ADDRESS" --server-name "$SERVER_NAME" --reality-target "$TARGET" --port "$PORT"
-systemctl show x-ui -p Restart --value | grep -qx on-failure ||
-  { echo "ERROR: unexpected x-ui restart policy" >&2; exit 1; }
-ss -H -ltn "sport = :$PORT" | grep -q . ||
-  { echo "ERROR: Xray listener TCP/$PORT is not active" >&2; exit 1; }
+systemctl enable x-ui >/dev/null
+if ! systemctl is-active --quiet x-ui; then systemctl start x-ui; fi
+python3 "$PROVISIONER" --address "$ADDRESS" --server-name "$ADDRESS" \
+  --reality-target 127.0.0.1:8443 --port "$PORT" --enable-browser-fallback
+systemctl show x-ui -p Restart --value | grep -qx on-failure || { echo "ERROR: unexpected x-ui restart policy" >&2; exit 1; }
+systemctl is-enabled --quiet x-ui && systemctl is-active --quiet x-ui || { echo "ERROR: x-ui is not enabled and active" >&2; exit 1; }
+ss -H -ltn "sport = :$PORT" | grep -q . || { echo "ERROR: Xray TCP/$PORT listener is not active" >&2; exit 1; }
 panel_listener="$(ss -H -ltn "sport = :${XUI_PANEL_PORT}")"
-[[ -n "$panel_listener" ]] || { echo "ERROR: panel listener was not found" >&2; exit 1; }
+[[ -n "$panel_listener" ]] || { echo "ERROR: 3x-ui panel listener is missing" >&2; exit 1; }
 if ! awk '$4 ~ /^127[.]0[.]0[.]1:/ { next } { bad=1 } END { exit bad }' <<<"$panel_listener"; then
-  echo "ERROR: panel is not listening only on loopback" >&2
-  exit 1
+  echo "ERROR: 3x-ui panel is not bound only to loopback" >&2; exit 1
 fi
-sub_listener="$(ss -H -ltn "sport = :2096")"
+sub_listener="$(ss -H -ltn sport = :2096)"
 if [[ -n "$sub_listener" ]] && ! awk '$4 ~ /^127[.]0[.]0[.]1:/ || $4 ~ /^\[::1\]:/ { next } { bad=1 } END { exit bad }' <<<"$sub_listener"; then
-  echo "ERROR: subscription listener is not loopback-only" >&2
-  exit 1
+  echo "ERROR: subscription listener is not loopback-only" >&2; exit 1
 fi
-echo "Provisioning complete; x-ui is enabled/active and managed listeners are up."
-echo "Private client profile: /etc/exit-vps/outbound.json (root-only)."
-if ! command -v ufw >/dev/null 2>&1 || ! ufw status 2>/dev/null | grep -q '^Status: active'; then
-  echo "Host UFW is inactive; verify provider firewall allows TCP/$PORT and SSH."
-fi
-echo "Admin panel is loopback-only; use an SSH tunnel."
+systemctl is-enabled --quiet exit-vps-cert-renew.timer 2>/dev/null || systemctl is-enabled --quiet snap.certbot.renew.timer ||
+  { echo "ERROR: automatic certificate renewal timer is not enabled" >&2; exit 1; }
+echo "Provisioning complete: $node_name ($country); IP certificate and visitor-IP placeholder are active."
+echo "Private cascade profile: /etc/exit-vps/outbound.json (root-only, mode 0600)."
+echo "Existing Docker containers and unrelated services were not restarted."

@@ -1,59 +1,41 @@
 # Personal exit VPS installer
 
-A guarded installer for one personal VLESS/TCP/REALITY exit node using 3x-ui/Xray. The VPS remains an ordinary host using its existing default route. The installer does not configure routing, NAT, a VPN gateway, or unrelated containers and services.
+Installs one personal VLESS/TCP/REALITY cascade node on an ordinary VPS. The host keeps its normal default route; the installer does not configure routing, NAT, WireGuard, or unrelated Docker services.
 
 ## One-command install
 
-Run as root on a supported server (Ubuntu 24.04/26.04 or Debian 12/13, amd64/arm64):
+On Ubuntu 24.04/26.04 or Debian 12/13, amd64/arm64:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/evolvestin/exit-vps/main/bootstrap.sh | sudo bash -s -- \
-  --address YOUR_SERVER_IP \
-  --server-name YOUR_REALITY_SNI \
-  --reality-target REACHABLE_TLS_HOST:443
+curl -fsSL https://raw.githubusercontent.com/evolvestin/exit-vps/main/bootstrap.sh | sudo bash -s -- --address YOUR_SERVER_IP
 ```
 
-Choose a REALITY SNI and a real TLS target reachable from that VPS. The defaults use inbound TCP port 443; change it with `--port PORT` if that port is occupied. The installer checks the requested port and existing services before it installs packages or changes firewall rules. It refuses unmanaged existing x-ui/Xray installations, occupied ports, unsupported systems, insufficient resources, and an unreachable TLS target.
+The installer audits the host before changing anything: OS, architecture, RAM/disk, listening TCP/UDP ports, active services, Docker published ports, x-ui/Xray ownership, the subscription listener, Nginx, and Certbot state. It refuses port conflicts or unmanaged x-ui/Nginx installations. It never stops unrelated services or containers.
 
-The checks report listening TCP/UDP sockets, running systemd services, Docker published ports, UFW state, disk/RAM, OS/architecture, existing x-ui/Xray state, and the REALITY TLS target. Provider firewalls are not visible from inside a VPS: allow SSH and the selected inbound TCP port in the hosting provider's firewall before connecting clients.
+The only required input is the public IPv4 address. TCP/443 carries VLESS/REALITY. TCP/80 serves ACME HTTP validation and redirects browsers to HTTPS. The hosting provider firewall must allow inbound TCP/80 and TCP/443; the script opens those ports in UFW only if UFW is already active.
 
-## What it installs
+## Browser placeholder and TLS
 
-- Pinned upstream 3x-ui v3.10.2 and its Xray service.
-- One VLESS/TCP/REALITY inbound on the selected TCP port.
-- A 3x-ui admin panel bound to loopback only; access it with an SSH tunnel.
-- The separate 3x-ui subscription listener is also bound to loopback, so it does not open an extra public port.
-- Root-only server state and client profile under `/etc/exit-vps/`.
-- A systemd-enabled service with restart-on-failure. The installer verifies it is enabled and active, checks the inbound listener and confirms the admin panel and subscription listener are loopback-only.
+The Xray REALITY inbound forwards ordinary browser TLS to a local Nginx placeholder on `127.0.0.1:8443`, matching the cascade entry node. Nginx also serves ACME challenges on port 80. The install script obtains a trusted Let's Encrypt IP-address certificate automatically, checks its IP SAN, and enables automatic renewal with an Nginx reload hook. IP certificates are short-lived (about six days), so the renewal timer is required.
 
-If UFW is already active, it adds an allow rule only for the selected inbound port. If UFW is inactive, the installer leaves it unchanged. It does not reboot the server or stop unrelated services.
+`ops/exit-vps/placeholder.html` is the Moscow Cloudflare-style 500 placeholder template. It retains the visitor-IP lookup through ipify and replaces the location text with the country detected once from the VPS IP during installation. The template does not look up its own country or make any additional location requests.
+
+Edit `node-name.txt` beside `bootstrap.sh` to customize the node label; the current value is `cdn-france 2`. The name and detected country are rendered into the page at install time. The detected country is stored in `/etc/exit-vps/location.txt`, so rerunning the installer does not repeat the lookup.
+
+## State and cascade profile
+
+The existing UUID, REALITY keypair, and short ID are preserved when adding the browser fallback. Root-only state and the client profile remain under `/etc/exit-vps/`; transfer `outbound.json` to the entry VPS only over a protected channel. The admin panel and subscription listener stay loopback-only.
 
 ## Read-only preflight
 
-To inspect a server without installing packages or changing its state, download the repository and run:
-
 ```sh
-sudo bash ops/exit-vps/install.sh --check \
-  --address YOUR_SERVER_IP \
-  --server-name YOUR_REALITY_SNI \
-  --reality-target REACHABLE_TLS_HOST:443
+sudo bash ops/exit-vps/install.sh --check --address YOUR_SERVER_IP
 ```
 
-The one-command install always runs these same checks before making changes.
+## Reboot persistence
 
-## Client profile and reboot check
-
-The client profile is `/etc/exit-vps/outbound.json`, mode `0600`. Transfer it only over a protected channel; do not paste it into chat, shell history, or logs.
-
-The script enables the systemd service, but it does not reboot a live VPS automatically. After a planned reboot, verify persistence with:
-
-```sh
-systemctl is-enabled x-ui
-systemctl is-active x-ui
-systemctl show x-ui -p Restart
-ss -lnt
-```
+Nginx, x-ui, and the certificate-renewal timer are enabled in systemd. The installer verifies each unit is enabled and active. It does not reboot a live server; a planned reboot acceptance should verify TCP/80, TCP/443, the page, certificate, and the same client identity afterward.
 
 ## Upstream
 
-The installer uses the official [3x-ui v3.10.2 installer](https://github.com/MHSanaei/3x-ui/blob/v3.10.2/README.md). Review the scripts before running them on a server that contains important workloads.
+The installer uses the official [3x-ui v3.10.2 installer](https://github.com/MHSanaei/3x-ui/blob/v3.10.2/README.md).

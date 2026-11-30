@@ -100,17 +100,26 @@ def main():
     p.add_argument("--server-name", required=True)
     p.add_argument("--reality-target", required=True)
     p.add_argument("--port", type=int, default=443)
+    p.add_argument("--enable-browser-fallback", action="store_true")
     args = p.parse_args()
     if not 1 <= args.port <= 65535:
         p.error("port must be in range 1..65535")
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(STATE, 0o700)
     meta_path, key_path = STATE / "provision.json", STATE / "keys.json"
-    meta = {"address": args.address, "server_name": args.server_name,
-            "reality_target": args.reality_target, "port": args.port,
+    meta = {"address": args.address, "server_name": args.address,
+            "reality_target": "127.0.0.1:8443", "port": args.port,
             "protocol": "vless", "network": "tcp", "security": "reality"}
-    if meta_path.exists() and json.loads(meta_path.read_text()) != meta:
-        raise RuntimeError("Managed endpoint differs; refusing implicit identity changes")
+    if meta_path.exists():
+        old_meta = json.loads(meta_path.read_text())
+        if old_meta != meta:
+            allowed_migration = (args.enable_browser_fallback and
+                old_meta.get("address") == args.address and old_meta.get("port") == args.port and
+                old_meta.get("protocol") == "vless" and old_meta.get("network") == "tcp" and
+                old_meta.get("security") == "reality")
+            if not allowed_migration:
+                raise RuntimeError("Managed endpoint differs; refusing implicit identity changes")
+            private_json(meta_path, meta)
     keys = json.loads(key_path.read_text()) if key_path.exists() else {
         "uuid": str(uuid.uuid4()), "short_id": secrets.token_hex(8),
         "reality": reality_keys()}
@@ -131,11 +140,11 @@ def main():
 
     client = {"id": keys["uuid"], "flow": "", "email": "exit-vps", "enable": True}
     stream = {"network": "tcp", "security": "reality", "realitySettings": {
-        "show": False, "dest": args.reality_target, "xver": 0,
-        "serverNames": [args.server_name], "privateKey": keys["reality"]["private"],
+        "show": False, "dest": "127.0.0.1:8443", "xver": 0,
+        "serverNames": [""], "privateKey": keys["reality"]["private"],
         "shortIds": [keys["short_id"]], "settings": {
             "publicKey": keys["reality"]["public"], "fingerprint": "chrome",
-            "serverName": args.server_name, "spiderX": "/"}}}
+            "serverName": args.address, "spiderX": "/"}}}
     inbound = {"enable": True, "remark": "Exit VPS", "port": args.port,
         "protocol": "vless", "settings": json.dumps(
             {"clients": [client], "decryption": "none", "fallbacks": []}),
@@ -160,7 +169,7 @@ def main():
         "settings": {"address": args.address, "port": args.port, "id": keys["uuid"],
                      "encryption": "none", "flow": ""},
         "streamSettings": {"network": "tcp", "security": "reality",
-            "realitySettings": {"serverName": args.server_name, "fingerprint": "chrome",
+            "realitySettings": {"serverName": args.address, "fingerprint": "chrome",
                                 "publicKey": keys["reality"]["public"],
                                 "shortId": keys["short_id"]}}}
     private_json(STATE / "outbound.json", profile)
