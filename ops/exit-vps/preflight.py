@@ -198,7 +198,7 @@ def main():
                        if 'nginx' not in line]
         elif required_port == 8443 and managed_nginx:
             current = [(proto, endpoint, line) for proto, endpoint, line in current
-                       if endpoint.startswith('127.0.0.1:8443') and 'nginx' in line]
+                       if not (endpoint.startswith('127.0.0.1:8443') and 'nginx' in line)]
         if current or docker_current:
             errors.append(f'TCP/{required_port} is occupied by an unmanaged listener/container')
     sub = [(proto, endpoint, line) for proto, port, endpoint, line in sockets
