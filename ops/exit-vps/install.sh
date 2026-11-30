@@ -227,6 +227,7 @@ set -eu
 /usr/bin/systemctl reload nginx
 HOOK
 chmod 755 /usr/local/sbin/exit-vps-cert-deploy
+install -d -m 700 /run/exit-vps-installer
 ~/.acme.sh/acme.sh --install-cert --force -d "$ADDRESS" \
   --key-file "$cert_dir/privkey.pem" --fullchain-file "$cert_dir/fullchain.pem" \
   --reloadcmd /usr/local/sbin/exit-vps-cert-deploy \
