@@ -238,6 +238,9 @@ chmod 755 /usr/local/sbin/exit-vps-cert-deploy
     echo "ERROR: could not configure Nginx certificate renewal hook" >&2
     exit 1
   }
+grep -qF 'Running reload cmd: /usr/local/sbin/exit-vps-cert-deploy' /run/exit-vps-installer/acme-install.log &&
+  grep -qF 'Reload successful' /run/exit-vps-installer/acme-install.log ||
+  { echo "ERROR: acme.sh did not verify the Nginx certificate deployment hook" >&2; exit 1; }
 
 [[ -x /usr/local/x-ui/x-ui ]] || { echo "ERROR: pinned 3x-ui binary is missing" >&2; exit 1; }
 [[ -s /etc/x-ui/install-result.env ]] || { echo "ERROR: 3x-ui private install settings are missing" >&2; exit 1; }
