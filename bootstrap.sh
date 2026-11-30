@@ -8,6 +8,7 @@ command -v tar >/dev/null 2>&1 || { echo "ERROR: tar is required for bootstrap" 
 archive="https://codeload.github.com/evolvestin/exit-vps/tar.gz/refs/heads/main"
 work="$(mktemp -d /run/exit-vps-bootstrap.XXXXXX)"
 trap 'rm -rf -- "$work"' EXIT
-curl --fail --silent --show-error --location "$archive" -o "$work/source.tar.gz"
+curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 \
+  "$archive" -o "$work/source.tar.gz"
 tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work"
 bash "$work/ops/exit-vps/install.sh" "$@"

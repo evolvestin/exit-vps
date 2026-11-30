@@ -46,17 +46,18 @@ def docker_ports():
     result = run(['docker', 'ps', '-q'], timeout=15)
     if result is None or result.returncode:
         return [], ['Docker is installed but its daemon could not be queried']
-    rows, errors = [], []
-    for ident in filter(None, result.stdout.splitlines()):
-        inspected = run(['docker', 'inspect', ident], timeout=15)
-        if inspected is None or inspected.returncode:
-            errors.append('Could not inspect a running Docker container')
-            continue
-        try:
-            container = json.loads(inspected.stdout)[0]
-        except (ValueError, IndexError, TypeError):
-            errors.append('Docker returned unreadable container metadata')
-            continue
+    identifiers = list(filter(None, result.stdout.splitlines()))
+    if not identifiers:
+        return [], []
+    inspected = run(['docker', 'inspect', *identifiers], timeout=30)
+    if inspected is None or inspected.returncode:
+        return [], ['Could not inspect running Docker containers']
+    try:
+        decoded = json.loads(inspected.stdout)
+    except (ValueError, TypeError):
+        return [], ['Docker returned unreadable container metadata']
+    rows = []
+    for container in decoded:
         mappings = []
         for target, bindings in (container.get('NetworkSettings', {}).get('Ports') or {}).items():
             for binding in bindings or []:
