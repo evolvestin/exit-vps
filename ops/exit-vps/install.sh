@@ -51,9 +51,15 @@ web=/var/www/exit-vps
 install -d -m 700 "$state"
 install -d -m 755 "$webroot/.well-known/acme-challenge" "$web"
 if [[ ! -s "$state/location.txt" ]]; then
-  country="$(curl --fail --silent --show-error --location --max-time 10 \
-    "https://ipapi.co/${ADDRESS}/country_name/" | tr -d '\r\n')" ||
-    { echo "ERROR: could not determine server country from its IP" >&2; exit 1; }
+  country=""
+  if country="$(curl --fail --silent --location --max-time 10 \
+    "https://ipapi.co/${ADDRESS}/country_name/" | tr -d '\r\n')"; then :; fi
+  if [[ -z "$country" ]]; then
+    country="$(curl --fail --silent --location --max-time 10 \
+      "https://ipwho.is/${ADDRESS}?fields=success,country" |
+      python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("country", "") if d.get("success") else "")') || true"
+  fi
+  [[ -n "$country" ]] || { echo "ERROR: could not determine server country from its IP" >&2; exit 1; }
   [[ -n "$country" && "$country" =~ ^[[:alpha:]][[:alpha:][:space:]-]{1,48}$ ]] ||
     { echo "ERROR: IP country lookup returned an invalid country" >&2; exit 1; }
   printf '%s\n' "$country" > "$state/location.txt"

@@ -156,8 +156,20 @@ def main():
 
     managed_nginx = (MANAGED_NGINX.is_file() and
                      '127.0.0.1:8443' in MANAGED_NGINX.read_text(errors='ignore'))
+    nginx_active_result = run(['systemctl', 'is-active', '--quiet', 'nginx'])
+    nginx_active = nginx_active_result is not None and nginx_active_result.returncode == 0
     if shutil.which('nginx') and not managed_nginx:
-        errors.append('an unmanaged Nginx installation exists; refusing to replace its configuration')
+        enabled_sites = [p for p in Path('/etc/nginx/sites-enabled').glob('*') if p.exists() or p.is_symlink()]
+        default_only = all(p.name == 'default' and p.is_symlink() and
+                           os.path.realpath(p) == '/etc/nginx/sites-available/default'
+                           for p in enabled_sites)
+        other_conf = [p for p in Path('/etc/nginx/conf.d').glob('*.conf')
+                      if p.name != 'exit-vps.conf']
+        package_only = default_only and not other_conf
+        if nginx_active or not package_only:
+            errors.append('an unmanaged Nginx service/configuration exists; refusing to replace it')
+        else:
+            print('Nginx: inactive package default only; safe to finish a partial installer run')
 
     sockets, socket_errors = listeners()
     errors.extend(socket_errors)
