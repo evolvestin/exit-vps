@@ -55,9 +55,10 @@ if [[ ! -s "$state/location.txt" ]]; then
   if country="$(curl --fail --silent --location --max-time 10 \
     "https://ipapi.co/${ADDRESS}/country_name/" | tr -d '\r\n')"; then :; fi
   if [[ -z "$country" ]]; then
-    country="$(curl --fail --silent --location --max-time 10 \
+    if ! country="$(curl --fail --silent --location --max-time 10 \
       "https://ipwho.is/${ADDRESS}?fields=success,country" |
-      python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("country", "") if d.get("success") else "")') || true"
+      python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("country", "") if d.get("success") else "")' |
+      tr -d '\r\n')"; then country=""; fi
   fi
   [[ -n "$country" ]] || { echo "ERROR: could not determine server country from its IP" >&2; exit 1; }
   [[ -n "$country" && "$country" =~ ^[[:alpha:]][[:alpha:][:space:]-]{1,48}$ ]] ||
