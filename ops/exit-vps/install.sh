@@ -145,31 +145,45 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: 
 fi
 
 cert_dir=/root/cert/ip
-nginx_stopped=0
-resume_nginx() {
-  if [[ "$nginx_stopped" == 1 ]]; then systemctl start nginx >/dev/null 2>&1 || true; fi
+certificate_is_valid() {
+  [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]] || return 1
+  openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkip "$ADDRESS" >/dev/null 2>&1 || return 1
+  openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkend 86400 >/dev/null 2>&1 || return 1
+  local certificate_key private_key
+  certificate_key="$(openssl x509 -in "$cert_dir/fullchain.pem" -pubkey -noout |
+    openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+  private_key="$(openssl pkey -in "$cert_dir/privkey.pem" -pubout -outform DER 2>/dev/null |
+    sha256sum | awk '{print $1}')"
+  [[ -n "$certificate_key" && "$certificate_key" == "$private_key" ]]
 }
-trap resume_nginx EXIT
-systemctl stop nginx
-nginx_stopped=1
-install -d -m 700 /run/exit-vps-installer
-cert_log=/run/exit-vps-installer/x-ui-ip-certificate.log
-printf '20\n6\ny\ny\n\n\n0\n0\n' | x-ui >"$cert_log" 2>&1 || {
-  tail -40 "$cert_log" >&2
-  echo "ERROR: 3x-ui built-in IP certificate request failed" >&2
-  exit 1
-}
-[[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]] || {
-  tail -40 "$cert_log" >&2
-  echo "ERROR: 3x-ui did not install its IP certificate files" >&2
-  exit 1
-}
-openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkip "$ADDRESS" >/dev/null ||
-  { echo "ERROR: issued certificate does not contain the VPS IP address" >&2; exit 1; }
-grep -qF "Certificate issued successfully for IP: $ADDRESS" "$cert_log" ||
-  { echo "ERROR: 3x-ui menu did not confirm certificate issuance" >&2; exit 1; }
+if ! certificate_is_valid; then
+  nginx_stopped=0
+  resume_nginx() {
+    if [[ "$nginx_stopped" == 1 ]]; then systemctl start nginx >/dev/null 2>&1 || true; fi
+  }
+  trap resume_nginx EXIT
+  systemctl stop nginx
+  nginx_stopped=1
+  install -d -m 700 /run/exit-vps-installer
+  cert_log=/run/exit-vps-installer/x-ui-ip-certificate.log
+  printf '20\n6\ny\ny\n\n\n0\n0\n' | x-ui >"$cert_log" 2>&1 || {
+    tail -40 "$cert_log" >&2
+    echo "ERROR: 3x-ui built-in IP certificate request failed" >&2
+    exit 1
+  }
+  certificate_is_valid || {
+    tail -40 "$cert_log" >&2
+    echo "ERROR: 3x-ui did not install a valid certificate and matching private key" >&2
+    exit 1
+  }
+  grep -qF "Certificate issued successfully for IP: $ADDRESS" "$cert_log" ||
+    { echo "ERROR: 3x-ui menu did not confirm certificate issuance" >&2; exit 1; }
+  systemctl start nginx
+  nginx_stopped=0
+  trap - EXIT
+fi
 ~/.acme.sh/acme.sh --install-cronjob >/dev/null 2>&1
-crontab -l 2>/dev/null | grep -Fq '/root/.acme.sh/acme.sh --cron' ||
+crontab -l 2>/dev/null | grep -Eq 'acme[.]sh.*--cron' ||
   { echo "ERROR: acme.sh automatic renewal cron job is missing" >&2; exit 1; }
 
 cat > "$nginx_conf" <<'NGINX'
@@ -199,7 +213,6 @@ sed -i "s/@@ADDRESS@@/$ADDRESS/g" "$nginx_conf"
 nginx -t
 systemctl reload nginx
 systemctl enable --now nginx
-nginx_stopped=0
 systemctl is-active --quiet nginx || { echo "ERROR: Nginx is not active" >&2; exit 1; }
 local_page="$(curl --fail --silent --show-error --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
 grep -qF "$country" <<<"$local_page" || { echo "ERROR: local fallback page misses the detected country" >&2; exit 1; }
