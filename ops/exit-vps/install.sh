@@ -205,8 +205,9 @@ server {
     ssl_certificate_key /root/cert/ip/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     root /var/www/exit-vps;
-    index index.html;
-    location / { try_files $uri $uri/ =404; }
+    error_page 500 /index.html;
+    location = /index.html { internal; }
+    location / { return 500; }
 }
 NGINX
 sed -i "s/@@ADDRESS@@/$ADDRESS/g" "$nginx_conf"
@@ -214,7 +215,9 @@ nginx -t
 systemctl reload nginx
 systemctl enable --now nginx
 systemctl is-active --quiet nginx || { echo "ERROR: Nginx is not active" >&2; exit 1; }
-local_page="$(curl --fail --silent --show-error --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
+local_page="$(curl --silent --show-error --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
+local_status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
+[[ "$local_status" == 500 ]] || { echo "ERROR: placeholder must return the Moscow HTTP 500 status" >&2; exit 1; }
 grep -qF "$country" <<<"$local_page" || { echo "ERROR: local fallback page misses the detected country" >&2; exit 1; }
 grep -qF "$node_name" <<<"$local_page" || { echo "ERROR: local fallback page misses the configured node name" >&2; exit 1; }
 grep -qF "fetch('https://api.ipify.org?format=json')" <<<"$local_page" ||
