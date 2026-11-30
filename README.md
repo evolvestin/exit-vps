@@ -20,7 +20,7 @@ The Xray REALITY inbound forwards ordinary browser TLS to a local Nginx placehol
 
 `ops/exit-vps/placeholder.html` is the Moscow Cloudflare-style 500 placeholder template. It retains the visitor-IP lookup through ipify and replaces the location text with the country detected once from the VPS IP during installation. The template does not look up its own country or make any additional location requests.
 
-Edit `node-name.txt` beside `bootstrap.sh` to customize the node label; the current value is `cdn-france 2`. The name and detected country are rendered into the page at install time. The detected country is stored in `/etc/exit-vps/location.txt`, so rerunning the installer does not repeat the lookup.
+Edit `node-name.txt` beside `bootstrap.sh` to customize the node label used in installer output; the current value is `cdn-france 2`. The node label is kept out of the original placeholder. The detected country is rendered into the page at install time and stored in `/etc/exit-vps/location.txt`, so rerunning the installer does not repeat the lookup.
 
 ## State and cascade profile
 

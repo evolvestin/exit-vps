@@ -99,14 +99,12 @@ fi
 country="$(tr -d '\r\n' < "$state/location.txt")"
 [[ -n "$country" && "$country" =~ ^[[:alpha:]][[:alpha:][:space:]-]{1,48}$ ]] ||
   { echo "ERROR: saved server country is invalid" >&2; exit 1; }
-python3 - "$PAGE" "$web/index.html" "$node_name" "$country" "$ADDRESS" <<'PY'
+python3 - "$PAGE" "$web/index.html" "$country" <<'PY'
 from pathlib import Path
 import sys
-source, target, name, country, address = sys.argv[1:]
+source, target, country = sys.argv[1:]
 text = Path(source).read_text(encoding='utf-8')
-for token, value in {'@@NODE_NAME@@': name, '@@COUNTRY@@': country,
-                     '@@SERVER_IP@@': address}.items():
-    text = text.replace(token, value)
+text = text.replace('@@COUNTRY@@', country)
 if '@@' in text:
     raise SystemExit('ERROR: placeholder template has unexpanded fields')
 Path(target).write_text(text, encoding='utf-8')
@@ -219,7 +217,6 @@ local_page="$(curl --silent --show-error --max-time 8 --resolve "$ADDRESS:8443:1
 local_status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
 [[ "$local_status" == 500 ]] || { echo "ERROR: placeholder must return the Moscow HTTP 500 status" >&2; exit 1; }
 grep -qF "$country" <<<"$local_page" || { echo "ERROR: local fallback page misses the detected country" >&2; exit 1; }
-grep -qF "$node_name" <<<"$local_page" || { echo "ERROR: local fallback page misses the configured node name" >&2; exit 1; }
 grep -qF "fetch('https://api.ipify.org?format=json')" <<<"$local_page" ||
   { echo "ERROR: Moscow placeholder visitor-IP lookup is missing" >&2; exit 1; }
 
