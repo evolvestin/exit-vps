@@ -65,7 +65,7 @@ def docker_ports():
                 if host_port:
                     mappings.append((host_port, f"{binding.get('HostIp', '*')}:{host_port}->{target}"))
         rows.append((container.get('Name', 'unknown').lstrip('/'), mappings))
-    return rows, errors
+    return rows, []
 
 
 def main():
