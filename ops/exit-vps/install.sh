@@ -36,11 +36,41 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 if ! command -v nginx >/dev/null 2>&1; then
   systemctl mask --runtime nginx.service >/dev/null 2>&1 || true
-  apt-get install -y -qq ca-certificates curl openssl python3 nginx snapd
+  apt-get install -y -qq ca-certificates curl openssl python3 nginx
   systemctl unmask --runtime nginx.service >/dev/null 2>&1 || true
 else
-  apt-get install -y -qq ca-certificates curl openssl python3 snapd
+  apt-get install -y -qq ca-certificates curl openssl python3
 fi
+
+ensure_xui() {
+  if ! command -v x-ui >/dev/null 2>&1; then
+    work=/run/exit-vps-installer
+    install -d -m 700 "$work"
+    installer="$work/install.sh"
+    log="$work/install.log"
+    curl --fail --silent --show-error --location \
+      "https://raw.githubusercontent.com/MHSanaei/3x-ui/$VERSION/install.sh" -o "$installer"
+    chmod 700 "$installer"
+    python3 - "$installer" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = 'bind_local="n"'
+if text.count(old) != 1:
+    raise SystemExit('Pinned installer changed; refusing an unsafe panel bind')
+path.write_text(text.replace(old, 'bind_local="y"', 1))
+PY
+    if ! XUI_SSL_MODE=none XUI_NONINTERACTIVE=1 bash "$installer" "$VERSION" >"$log" 2>&1; then
+      rm -f "$installer" "$log"; rmdir "$work"
+      echo "ERROR: official 3x-ui installer failed; sensitive output was discarded" >&2
+      exit 1
+    fi
+    rm -f "$installer" "$log"; rmdir "$work"
+  fi
+  systemctl enable x-ui >/dev/null
+  if ! systemctl is-active --quiet x-ui; then systemctl start x-ui; fi
+}
 
 node_name="$(tr -d '\r\n' < "$NODE_NAME_FILE")"
 [[ -n "$node_name" && "$node_name" =~ ^[A-Za-z0-9._[:space:]-]+$ ]] ||
@@ -82,6 +112,7 @@ if '@@' in text:
 Path(target).write_text(text, encoding='utf-8')
 PY
 chmod 644 "$web/index.html"
+ensure_xui
 
 if [[ -L /etc/nginx/sites-enabled/default ]] &&
    [[ "$(readlink -f /etc/nginx/sites-enabled/default)" == "/etc/nginx/sites-available/default" ]]; then
@@ -113,62 +144,33 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: 
   ufw allow "$PORT/tcp" comment "Exit VPS VLESS inbound" >/dev/null
 fi
 
-systemctl enable --now snapd.socket
-for _ in {1..30}; do snap version >/dev/null 2>&1 && break; sleep 1; done
-if ! snap list certbot >/dev/null 2>&1; then snap install certbot --classic; fi
-ln -sf /snap/bin/certbot /usr/local/bin/certbot
-cert_version="$(certbot --version 2>&1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)"
-[[ -n "$cert_version" ]] || { echo "ERROR: could not determine Certbot version" >&2; exit 1; }
-python3 - "$cert_version" <<'PY'
-import sys
-if tuple(int(p) for p in sys.argv[1].split('.')) < (5, 4):
-    raise SystemExit('ERROR: Certbot 5.4+ is required for automatic IP certificates')
-PY
-
-install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
-cat > /usr/local/sbin/exit-vps-cert-deploy <<'HOOK'
-#!/bin/sh
-set -eu
-/usr/sbin/nginx -t
-/usr/bin/systemctl reload nginx
-HOOK
-chmod 755 /usr/local/sbin/exit-vps-cert-deploy
-ln -sf /usr/local/sbin/exit-vps-cert-deploy /etc/letsencrypt/renewal-hooks/deploy/50-exit-vps-nginx
-cert_dir="/etc/letsencrypt/live/$ADDRESS"
-if [[ ! -s "$cert_dir/fullchain.pem" || ! -s "$cert_dir/privkey.pem" ]]; then
-  certbot certonly --non-interactive --agree-tos --register-unsafely-without-email \
-    --webroot --webroot-path "$webroot" --ip-address "$ADDRESS" \
-    --preferred-profile shortlived --cert-name "$ADDRESS"
-fi
+cert_dir=/root/cert/ip
+nginx_stopped=0
+resume_nginx() {
+  if [[ "$nginx_stopped" == 1 ]]; then systemctl start nginx >/dev/null 2>&1 || true; fi
+}
+trap resume_nginx EXIT
+systemctl stop nginx
+nginx_stopped=1
+install -d -m 700 /run/exit-vps-installer
+cert_log=/run/exit-vps-installer/x-ui-ip-certificate.log
+printf '20\n6\ny\ny\n\n\n0\n0\n' | x-ui >"$cert_log" 2>&1 || {
+  tail -40 "$cert_log" >&2
+  echo "ERROR: 3x-ui built-in IP certificate request failed" >&2
+  exit 1
+}
+[[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]] || {
+  tail -40 "$cert_log" >&2
+  echo "ERROR: 3x-ui did not install its IP certificate files" >&2
+  exit 1
+}
 openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkip "$ADDRESS" >/dev/null ||
   { echo "ERROR: issued certificate does not contain the VPS IP address" >&2; exit 1; }
-
-if systemctl list-unit-files snap.certbot.renew.timer --no-legend 2>/dev/null | grep -q snap.certbot.renew.timer; then
-  systemctl enable --now snap.certbot.renew.timer
-else
-  cat > /etc/systemd/system/exit-vps-cert-renew.service <<'UNIT'
-[Unit]
-Description=Renew the exit VPS IP certificate
-After=network-online.target
-Wants=network-online.target
-[Service]
-Type=oneshot
-ExecStart=/snap/bin/certbot renew --quiet
-UNIT
-  cat > /etc/systemd/system/exit-vps-cert-renew.timer <<'UNIT'
-[Unit]
-Description=Check exit VPS certificate renewal twice daily
-[Timer]
-OnBootSec=10min
-OnUnitActiveSec=12h
-RandomizedDelaySec=30min
-Persistent=true
-[Install]
-WantedBy=timers.target
-UNIT
-  systemctl daemon-reload
-  systemctl enable --now exit-vps-cert-renew.timer
-fi
+grep -qF "Certificate issued successfully for IP: $ADDRESS" "$cert_log" ||
+  { echo "ERROR: 3x-ui menu did not confirm certificate issuance" >&2; exit 1; }
+~/.acme.sh/acme.sh --install-cronjob >/dev/null 2>&1
+crontab -l 2>/dev/null | grep -Fq '/root/.acme.sh/acme.sh --cron' ||
+  { echo "ERROR: acme.sh automatic renewal cron job is missing" >&2; exit 1; }
 
 cat > "$nginx_conf" <<'NGINX'
 server {
@@ -185,8 +187,8 @@ server {
 server {
     listen 127.0.0.1:8443 ssl default_server;
     server_name _;
-    ssl_certificate /etc/letsencrypt/live/@@ADDRESS@@/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/@@ADDRESS@@/privkey.pem;
+    ssl_certificate /root/cert/ip/fullchain.pem;
+    ssl_certificate_key /root/cert/ip/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     root /var/www/exit-vps;
     index index.html;
@@ -197,6 +199,7 @@ sed -i "s/@@ADDRESS@@/$ADDRESS/g" "$nginx_conf"
 nginx -t
 systemctl reload nginx
 systemctl enable --now nginx
+nginx_stopped=0
 systemctl is-active --quiet nginx || { echo "ERROR: Nginx is not active" >&2; exit 1; }
 local_page="$(curl --fail --silent --show-error --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
 grep -qF "$country" <<<"$local_page" || { echo "ERROR: local fallback page misses the detected country" >&2; exit 1; }
@@ -204,31 +207,23 @@ grep -qF "$node_name" <<<"$local_page" || { echo "ERROR: local fallback page mis
 grep -qF "fetch('https://api.ipify.org?format=json')" <<<"$local_page" ||
   { echo "ERROR: Moscow placeholder visitor-IP lookup is missing" >&2; exit 1; }
 
-if ! command -v x-ui >/dev/null 2>&1; then
-  work=/run/exit-vps-installer
-  install -d -m 700 "$work"
-  installer="$work/install.sh"
-  log="$work/install.log"
-  curl --fail --silent --show-error --location \
-    "https://raw.githubusercontent.com/MHSanaei/3x-ui/$VERSION/install.sh" -o "$installer"
-  chmod 700 "$installer"
-  python3 - "$installer" <<'PY'
-from pathlib import Path
-import sys
-path = Path(sys.argv[1])
-text = path.read_text()
-old = 'bind_local="n"'
-if text.count(old) != 1:
-    raise SystemExit('Pinned installer changed; refusing an unsafe panel bind')
-path.write_text(text.replace(old, 'bind_local="y"', 1))
-PY
-  if ! XUI_SSL_MODE=none XUI_NONINTERACTIVE=1 bash "$installer" "$VERSION" >"$log" 2>&1; then
-    rm -f "$installer" "$log"; rmdir "$work"
-    echo "ERROR: official 3x-ui installer failed; sensitive output was discarded" >&2
+cat > /usr/local/sbin/exit-vps-cert-deploy <<'HOOK'
+#!/bin/sh
+set -eu
+/usr/sbin/nginx -t
+/usr/bin/systemctl reload nginx
+HOOK
+chmod 755 /usr/local/sbin/exit-vps-cert-deploy
+~/.acme.sh/acme.sh --install-cert --force -d "$ADDRESS" \
+  --key-file "$cert_dir/privkey.pem" --fullchain-file "$cert_dir/fullchain.pem" \
+  --reloadcmd /usr/local/sbin/exit-vps-cert-deploy \
+  >/run/exit-vps-installer/acme-install.log 2>&1 || {
+    tail -20 /run/exit-vps-installer/acme-install.log >&2
+    echo "ERROR: could not configure Nginx certificate renewal hook" >&2
     exit 1
-  fi
-  rm -f "$installer" "$log"; rmdir "$work"
-fi
+  }
+
+[[ -x /usr/local/x-ui/x-ui ]] || { echo "ERROR: pinned 3x-ui binary is missing" >&2; exit 1; }
 [[ -s /etc/x-ui/install-result.env ]] || { echo "ERROR: 3x-ui private install settings are missing" >&2; exit 1; }
 chmod 600 /etc/x-ui/install-result.env
 xui="$(command -v x-ui)"
@@ -267,8 +262,6 @@ sub_listener="$(ss -H -ltn sport = :2096)"
 if [[ -n "$sub_listener" ]] && ! awk '$4 ~ /^127[.]0[.]0[.]1:/ || $4 ~ /^\[::1\]:/ { next } { bad=1 } END { exit bad }' <<<"$sub_listener"; then
   echo "ERROR: subscription listener is not loopback-only" >&2; exit 1
 fi
-systemctl is-enabled --quiet exit-vps-cert-renew.timer 2>/dev/null || systemctl is-enabled --quiet snap.certbot.renew.timer ||
-  { echo "ERROR: automatic certificate renewal timer is not enabled" >&2; exit 1; }
-echo "Provisioning complete: $node_name ($country); IP certificate and visitor-IP placeholder are active."
+echo "Provisioning complete: $node_name ($country); 3x-ui IP certificate and visitor-IP placeholder are active."
 echo "Private cascade profile: /etc/exit-vps/outbound.json (root-only, mode 0600)."
 echo "Existing Docker containers and unrelated services were not restarted."

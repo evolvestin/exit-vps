@@ -154,8 +154,11 @@ def main():
         errors.append('managed state exists but x-ui installation is missing')
     print(f'x-ui installed/active: {xui_present}/{xui_active}; managed exit state: {managed is not None}')
 
-    managed_nginx = (MANAGED_NGINX.is_file() and
-                     '127.0.0.1:8443' in MANAGED_NGINX.read_text(errors='ignore'))
+    nginx_text = MANAGED_NGINX.read_text(errors='ignore') if MANAGED_NGINX.is_file() else ''
+    managed_nginx = ('listen 80 default_server;' in nginx_text and
+                     '/var/lib/exit-vps/acme-webroot' in nginx_text and
+                     ('127.0.0.1:8443' in nginx_text or
+                      'location / { return 404; }' in nginx_text))
     nginx_active_result = run(['systemctl', 'is-active', '--quiet', 'nginx'])
     nginx_active = nginx_active_result is not None and nginx_active_result.returncode == 0
     if shutil.which('nginx') and not managed_nginx:
@@ -166,10 +169,11 @@ def main():
         other_conf = [p for p in Path('/etc/nginx/conf.d').glob('*.conf')
                       if p.name != 'exit-vps.conf']
         package_only = default_only and not other_conf
-        if nginx_active or not package_only:
+        partial_exit_vps = (managed_nginx and not enabled_sites and not other_conf)
+        if (nginx_active and not partial_exit_vps) or not (package_only or partial_exit_vps):
             errors.append('an unmanaged Nginx service/configuration exists; refusing to replace it')
         else:
-            print('Nginx: inactive package default only; safe to finish a partial installer run')
+            print('Nginx: package default or recognized partial exit-vps config; safe to continue')
 
     sockets, socket_errors = listeners()
     errors.extend(socket_errors)
@@ -218,7 +222,7 @@ def main():
     if shutil.which('ufw'):
         firewall = run(['ufw', 'status'])
         print('UFW: ' + (firewall.stdout.strip().splitlines()[0] if firewall and firewall.stdout.strip() else 'unavailable'))
-    print('Provider firewall: inbound TCP/80 (certificate validation) and TCP/443 (VLESS/REALITY) must be allowed.')
+    print('Provider firewall: inbound TCP/80 (3x-ui IP certificate validation) and TCP/443 (VLESS/REALITY) must be allowed.')
 
     if errors:
         print('Preflight failed; no packages, files, firewall rules or services were changed:', file=sys.stderr)

@@ -10,13 +10,13 @@ On Ubuntu 24.04/26.04 or Debian 12/13, amd64/arm64:
 curl -fsSL https://raw.githubusercontent.com/evolvestin/exit-vps/main/bootstrap.sh | sudo bash -s -- --address YOUR_SERVER_IP
 ```
 
-The installer audits the host before changing anything: OS, architecture, RAM/disk, listening TCP/UDP ports, active services, Docker published ports, x-ui/Xray ownership, the subscription listener, Nginx, and Certbot state. It refuses port conflicts or unmanaged x-ui/Nginx installations. It never stops unrelated services or containers.
+The installer audits the host before changing anything: OS, architecture, RAM/disk, listening TCP/UDP ports, active services, Docker published ports, x-ui/Xray ownership, the subscription listener, Nginx, and certificate-management state. It refuses port conflicts or unmanaged x-ui/Nginx installations. It never stops unrelated services or containers.
 
 The only required input is the public IPv4 address. TCP/443 carries VLESS/REALITY. TCP/80 serves ACME HTTP validation and redirects browsers to HTTPS. The hosting provider firewall must allow inbound TCP/80 and TCP/443; the script opens those ports in UFW only if UFW is already active.
 
 ## Browser placeholder and TLS
 
-The Xray REALITY inbound forwards ordinary browser TLS to a local Nginx placeholder on `127.0.0.1:8443`, matching the cascade entry node. Nginx also serves ACME challenges on port 80. The install script obtains a trusted Let's Encrypt IP-address certificate automatically, checks its IP SAN, and enables automatic renewal with an Nginx reload hook. IP certificates are short-lived (about six days), so the renewal timer is required.
+The Xray REALITY inbound forwards ordinary browser TLS to a local Nginx placeholder on `127.0.0.1:8443`, matching the cascade entry node. Nginx redirects HTTP on port 80 to HTTPS. The installer invokes the built-in “Get SSL for IP Address” workflow in pinned 3x-ui v3.10.2, checks the issued certificate's IP SAN, and configures the 3x-ui-managed acme.sh renewal job with an Nginx reload hook. IP certificates are short-lived (about six days), so the acme.sh cron job is required.
 
 `ops/exit-vps/placeholder.html` is the Moscow Cloudflare-style 500 placeholder template. It retains the visitor-IP lookup through ipify and replaces the location text with the country detected once from the VPS IP during installation. The template does not look up its own country or make any additional location requests.
 
@@ -34,7 +34,7 @@ sudo bash ops/exit-vps/install.sh --check --address YOUR_SERVER_IP
 
 ## Reboot persistence
 
-Nginx, x-ui, and the certificate-renewal timer are enabled in systemd. The installer verifies each unit is enabled and active. It does not reboot a live server; a planned reboot acceptance should verify TCP/80, TCP/443, the page, certificate, and the same client identity afterward.
+Nginx and x-ui are enabled in systemd; acme.sh renewal is scheduled by the root cron job managed by 3x-ui. The installer verifies the services and renewal job. It does not reboot a live server; a planned reboot acceptance should verify TCP/80, TCP/443, the page, certificate, and the same client identity afterward.
 
 ## Upstream
 
