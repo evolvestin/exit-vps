@@ -11,6 +11,7 @@ import sys
 
 STATE = Path('/etc/exit-vps')
 MANAGED_NGINX = Path('/etc/nginx/conf.d/exit-vps.conf')
+MIN_XUI_VERSION = (3, 10, 2)
 
 
 def run(args, timeout=12):
@@ -66,6 +67,19 @@ def docker_ports():
                     mappings.append((host_port, f"{binding.get('HostIp', '*')}:{host_port}->{target}"))
         rows.append((container.get('Name', 'unknown').lstrip('/'), mappings))
     return rows, []
+
+
+def xui_version():
+    binary = Path('/usr/local/x-ui/x-ui')
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        return None
+    result = run([str(binary), '-v'])
+    if result is None or result.returncode:
+        return None
+    import re
+    match = re.search(r'(?<![0-9])v?(\d+)\.(\d+)\.(\d+)(?![0-9])',
+                      result.stdout + '\n' + result.stderr)
+    return tuple(map(int, match.groups())) if match else None
 
 
 def main():
@@ -136,7 +150,8 @@ def main():
         errors.append('managed state is unreadable; refusing to change the host')
     if managed is not None and (managed.get('address') != args.address or managed.get('port') != args.port):
         errors.append('requested address/port differs from managed state; refusing implicit identity changes')
-    xui_present = (shutil.which('x-ui') is not None or Path('/etc/x-ui/x-ui.db').exists()
+    xui_present = (shutil.which('x-ui') is not None or Path('/usr/local/x-ui/x-ui').exists()
+                   or Path('/etc/x-ui/x-ui.db').exists()
                    or Path('/usr/local/x-ui/bin/config.json').exists())
     xui_running = run(['systemctl', 'is-active', '--quiet', 'x-ui'])
     xui_active = xui_running is not None and xui_running.returncode == 0
@@ -149,10 +164,23 @@ def main():
         if name == 'xray' or name.startswith('xray-linux-'):
             xray_active = True
             break
-    if (xui_present or xui_active or xray_active) and managed is None:
-        errors.append('an unmanaged x-ui/Xray installation exists; no changes are safe')
+    current_xui_version = xui_version() if xui_present else None
+    if xui_present and current_xui_version is None:
+        errors.append('x-ui is present but its native binary/version cannot be identified safely')
+    if xui_present and shutil.which('x-ui') is None:
+        errors.append('x-ui native binary exists but the x-ui management command is missing')
+    if xray_active and not xui_present:
+        errors.append('a standalone Xray process exists without a recognized x-ui installation')
     if managed is not None and not xui_present:
         errors.append('managed state exists but x-ui installation is missing')
+    if current_xui_version is not None:
+        version_text = '.'.join(map(str, current_xui_version))
+        if current_xui_version < MIN_XUI_VERSION:
+            print(f'x-ui version: {version_text}; installer will upgrade to {MIN_XUI_VERSION[0]}.{MIN_XUI_VERSION[1]}.{MIN_XUI_VERSION[2]}')
+        elif current_xui_version > MIN_XUI_VERSION:
+            print(f'x-ui version: {version_text}; newer than required, installer will keep it')
+        else:
+            print(f'x-ui version: {version_text}; meets the required version')
     print(f'x-ui installed/active: {xui_present}/{xui_active}; managed exit state: {managed is not None}')
 
     nginx_text = MANAGED_NGINX.read_text(errors='ignore') if MANAGED_NGINX.is_file() else ''
@@ -213,9 +241,8 @@ def main():
                        if port == args.port]
     if docker_selected:
         errors.append(f'TCP/{args.port} is published by a Docker container; refusing to take the port')
-    if selected and managed is None:
-        errors.append(f'TCP/{args.port} is occupied')
-    elif selected and not all('xray' in line.lower() for _proto, _endpoint, line in selected):
+    if selected and not (xui_present and xui_active and
+                         all('xray' in line.lower() for _proto, _endpoint, line in selected)):
         errors.append(f'TCP/{args.port} is not owned only by the managed Xray inbound')
 
     if shutil.which('certbot') and not managed_path.exists():

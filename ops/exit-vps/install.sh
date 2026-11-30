@@ -43,7 +43,18 @@ else
 fi
 
 ensure_xui() {
-  if ! command -v x-ui >/dev/null 2>&1; then
+  installed_version() {
+    /usr/local/x-ui/x-ui -v 2>/dev/null | python3 -c 'import re,sys; m=re.search(r"(?<![0-9])v?(\d+)\.(\d+)\.(\d+)(?![0-9])",sys.stdin.read()); print(".".join(m.groups()) if m else "")'
+  }
+  version_is_older() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+def version(value):
+    return tuple(int(part) for part in value.split('.'))
+raise SystemExit(0 if version(sys.argv[1]) < version(sys.argv[2]) else 1)
+PY
+  }
+  install_or_upgrade_xui() {
     work=/run/exit-vps-installer
     install -d -m 700 "$work"
     installer="$work/install.sh"
@@ -67,9 +78,79 @@ PY
       exit 1
     fi
     rm -f "$installer" "$log"; rmdir "$work"
+  }
+  if [[ ! -x /usr/local/x-ui/x-ui ]]; then
+    install_or_upgrade_xui
+  else
+    current_version="$(installed_version)"
+    [[ -n "$current_version" ]] || { echo "ERROR: could not identify the installed 3x-ui version" >&2; exit 1; }
+    if version_is_older "$current_version" "${VERSION#v}"; then
+      echo "Updating 3x-ui $current_version to $VERSION while preserving its database and settings."
+      install_or_upgrade_xui
+    else
+      echo "Reusing installed 3x-ui $current_version (required: ${VERSION#v}); no panel update needed."
+    fi
   fi
+  current_version="$(installed_version)"
+  [[ -n "$current_version" ]] && ! version_is_older "$current_version" "${VERSION#v}" || {
+    echo "ERROR: 3x-ui is still older than the required $VERSION after installation/update" >&2; exit 1;
+  }
   systemctl enable x-ui >/dev/null
   if ! systemctl is-active --quiet x-ui; then systemctl start x-ui; fi
+}
+
+ensure_xui_access_file() {
+  local result_file=/etc/x-ui/install-result.env settings panel_port web_path token
+  if [[ -s "$result_file" ]]; then
+    chmod 600 "$result_file"
+    chown root:root "$result_file"
+    # The official unattended installer writes this private file. If it has
+    # credentials, keep using them; older interactive installs may not have it.
+    # shellcheck disable=SC1090
+    . "$result_file"
+    if [[ -n "${XUI_EXIT_VPS_API_TOKEN:-}" && "${XUI_PANEL_PORT:-}" =~ ^[0-9]+$ &&
+          -n "${XUI_WEB_BASE_PATH+x}" ]]; then
+      return 0
+    fi
+  fi
+
+  settings="$(/usr/local/x-ui/x-ui setting -show true 2>/dev/null)" || {
+    echo "ERROR: could not read current 3x-ui settings" >&2; exit 1;
+  }
+  panel_port="$(awk -F': ' '$1 == "port" { print $2; exit }' <<<"$settings")"
+  web_path="$(awk -F': ' '$1 == "webBasePath" { print $2; exit }' <<<"$settings")"
+  [[ "$panel_port" =~ ^[0-9]+$ ]] && ((panel_port >= 1 && panel_port <= 65535)) || {
+    echo "ERROR: could not identify the existing 3x-ui panel port" >&2; exit 1;
+  }
+  [[ "$web_path" =~ ^/[A-Za-z0-9._/-]*/?$ ]] || {
+    echo "ERROR: existing 3x-ui base path is missing or unsupported" >&2; exit 1;
+  }
+  token="${XUI_EXIT_VPS_API_TOKEN:-}"
+  if [[ -z "$token" ]]; then
+    token="$(/usr/local/x-ui/x-ui setting -getApiToken -tokenName exit-vps -tokenScope node-sync 2>/dev/null |
+      awk -F': ' '$1 == "apiToken" { print $2; exit }')"
+  fi
+  [[ "$token" =~ ^[A-Za-z0-9_-]{32,}$ ]] || {
+    echo "ERROR: 3x-ui did not return an API token" >&2; exit 1;
+  }
+  install -d -o root -g root -m 700 /etc/x-ui
+  local previous_umask
+  previous_umask="$(umask)"
+  umask 077
+  if [[ -s "$result_file" ]]; then
+    [[ -n "${XUI_PANEL_PORT:-}" ]] || printf 'XUI_PANEL_PORT=%q\n' "$panel_port" >> "$result_file"
+    [[ -n "${XUI_WEB_BASE_PATH:-}" ]] || printf 'XUI_WEB_BASE_PATH=%q\n' "$web_path" >> "$result_file"
+    [[ -n "${XUI_EXIT_VPS_API_TOKEN:-}" ]] || printf 'XUI_EXIT_VPS_API_TOKEN=%q\n' "$token" >> "$result_file"
+  else
+    {
+      printf 'XUI_PANEL_PORT=%q\n' "$panel_port"
+      printf 'XUI_WEB_BASE_PATH=%q\n' "$web_path"
+      printf 'XUI_EXIT_VPS_API_TOKEN=%q\n' "$token"
+    } > "$result_file"
+  fi
+  chmod 600 "$result_file"
+  chown root:root "$result_file"
+  umask "$previous_umask"
 }
 
 node_name="$(tr -d '\r\n' < "$NODE_NAME_FILE")"
@@ -111,6 +192,7 @@ Path(target).write_text(text, encoding='utf-8')
 PY
 chmod 644 "$web/index.html"
 ensure_xui
+ensure_xui_access_file
 
 if [[ -L /etc/nginx/sites-enabled/default ]] &&
    [[ "$(readlink -f /etc/nginx/sites-enabled/default)" == "/etc/nginx/sites-available/default" ]]; then
@@ -251,7 +333,7 @@ grep -qF 'Running reload cmd: /usr/local/sbin/exit-vps-cert-deploy' /run/exit-vp
   { echo "ERROR: acme.sh did not verify the Nginx certificate deployment hook" >&2; exit 1; }
 
 [[ -x /usr/local/x-ui/x-ui ]] || { echo "ERROR: pinned 3x-ui binary is missing" >&2; exit 1; }
-[[ -s /etc/x-ui/install-result.env ]] || { echo "ERROR: 3x-ui private install settings are missing" >&2; exit 1; }
+[[ -s /etc/x-ui/install-result.env ]] || { echo "ERROR: 3x-ui private access settings are missing" >&2; exit 1; }
 chmod 600 /etc/x-ui/install-result.env
 xui="$(command -v x-ui)"
 . /etc/x-ui/install-result.env

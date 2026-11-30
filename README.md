@@ -10,7 +10,7 @@ On Ubuntu 24.04/26.04 or Debian 12/13, amd64/arm64:
 curl -fsSL https://raw.githubusercontent.com/evolvestin/exit-vps/main/bootstrap.sh | sudo bash -s -- --address YOUR_SERVER_IP
 ```
 
-The installer audits the host before changing anything: OS, architecture, RAM/disk, listening TCP/UDP ports, active services, Docker published ports, x-ui/Xray ownership, the subscription listener, Nginx, and certificate-management state. It refuses port conflicts or unmanaged x-ui/Nginx installations. It never stops unrelated services or containers.
+The installer audits the host before changing anything: OS, architecture, RAM/disk, listening TCP/UDP ports, active services, Docker published ports, x-ui/Xray ownership, the subscription listener, Nginx, and certificate-management state. A recognized native 3x-ui installation is reused: versions below v3.10.2 are upgraded in place, while v3.10.2 or newer is kept. If an older interactive installation has no private installer credentials file, the script creates a dedicated root-only, node-sync-scoped API token through the x-ui CLI without changing the panel password. Actual port conflicts and unmanaged Nginx configurations are refused. It never stops unrelated services or containers.
 
 The only required input is the public IPv4 address. TCP/443 carries VLESS/REALITY. TCP/80 serves ACME HTTP validation and redirects browsers to HTTPS. The hosting provider firewall must allow inbound TCP/80 and TCP/443; the script opens those ports in UFW only if UFW is already active.
 

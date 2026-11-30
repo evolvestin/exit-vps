@@ -32,15 +32,15 @@ def private_json(path, value):
 def settings():
     if not ENV_FILE.is_file():
         raise RuntimeError("3x-ui installer result is missing")
-    code = 'set -a; . "$1"; printf "%s\\0%s\\0%s\\0%s" "$XUI_USERNAME" "$XUI_PASSWORD" "$XUI_PANEL_PORT" "$XUI_WEB_BASE_PATH"'
+    code = 'set -a; . "$1"; printf "%s\\0%s\\0%s\\0%s\\0%s" "${XUI_USERNAME:-}" "${XUI_PASSWORD:-}" "${XUI_PANEL_PORT:-}" "${XUI_WEB_BASE_PATH:-}" "${XUI_EXIT_VPS_API_TOKEN:-${XUI_API_TOKEN:-}}"'
     raw = subprocess.run(["bash", "-c", code, "exit-vps", str(ENV_FILE)],
                          check=True, capture_output=True).stdout.split(b"\0")
-    if len(raw) != 4:
+    if len(raw) != 5:
         raise RuntimeError("Could not read private 3x-ui settings")
-    username, password, port, path = (v.decode() for v in raw)
-    if not username or not password or not port.isdigit():
+    username, password, port, path, token = (v.decode() for v in raw)
+    if not port.isdigit() or not (token or (username and password)):
         raise RuntimeError("3x-ui settings are incomplete")
-    return username, password, int(port), path.strip("/")
+    return username, password, int(port), path.strip("/"), token
 
 
 def run(args):
@@ -64,29 +64,34 @@ def reality_keys():
 
 
 class Panel:
-    def __init__(self, port, path, username, password):
+    def __init__(self, port, path, username, password, token):
         self.base = f"http://127.0.0.1:{port}/" + (path + "/" if path else "")
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.token = token
         self.csrf = ""
-        for attempt in range(30):
-            try:
-                self.csrf = self.request("csrf-token")
-                break
-            except urllib.error.URLError:
-                if attempt == 29:
-                    raise
-                time.sleep(1)
-        self.request("login", {"username": username, "password": password}, form=True)
-        self.csrf = self.request("csrf-token")
+        if not self.token:
+            for attempt in range(30):
+                try:
+                    self.csrf = self.request("csrf-token")
+                    break
+                except urllib.error.URLError:
+                    if attempt == 29:
+                        raise
+                    time.sleep(1)
+            self.request("login", {"username": username, "password": password}, form=True)
+            self.csrf = self.request("csrf-token")
 
     def request(self, endpoint, data=None, form=False):
         body = None
         if data is not None:
             body = urllib.parse.urlencode(data).encode() if form else json.dumps(data).encode()
-        req = urllib.request.Request(self.base + endpoint, data=body, headers={
+        headers = {
             "Content-Type": "application/x-www-form-urlencoded" if form else "application/json",
-            "X-CSRF-Token": self.csrf, "Origin": self.base.rstrip("/"), "Referer": self.base})
+            "X-CSRF-Token": self.csrf, "Origin": self.base.rstrip("/"), "Referer": self.base}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        req = urllib.request.Request(self.base + endpoint, data=body, headers=headers)
         with self.opener.open(req, timeout=20) as response:
             result = json.load(response)
         if not result.get("success"):
@@ -128,8 +133,8 @@ def main():
     if not meta_path.exists():
         private_json(meta_path, meta)
 
-    username, password, panel_port, path = settings()
-    panel = Panel(panel_port, path, username, password)
+    username, password, panel_port, path, token = settings()
+    panel = Panel(panel_port, path, username, password, token)
     rows = panel.request("panel/api/inbounds/list")
     owner = next((r for r in rows if int(r.get("port", 0)) == args.port), None)
     managed = next((r for r in rows if r.get("remark") == "Exit VPS"), None)
