@@ -49,6 +49,12 @@ sudo bash ops/exit-vps/install.sh --check --address YOUR_SERVER_IP
 
 Nginx and x-ui are enabled in systemd; acme.sh renewal is scheduled by the root cron job managed by 3x-ui. The installer verifies the services and renewal job. It does not reboot a live server; a planned reboot acceptance should verify TCP/80, TCP/443, the page, certificate, and the same client identity afterward.
 
+## Installer cleanup
+
+On success, an ordinary error, or SIGINT/SIGTERM, the installer removes its downloaded bootstrap source under `/run/exit-vps-bootstrap.*`, its work files and logs under `/run/exit-vps-installer`, the pinned 3x-ui installer archive/checksum and temporary `x-ui-temp.<pid>` wrapper it started, and known interrupted provisioner `.tmp` files. The temporary installer directory is removed when empty. At the start of a later run, stale 3x-ui wrappers are removed only when their recorded PID is no longer running; matching archive files are then removed too. A live updater's wrapper/archive is left alone.
+
+Required runtime data stays in place: `/etc/exit-vps` state and node label, `/etc/x-ui/install-result.env`, x-ui settings/database, Nginx configuration, acme.sh configuration/renewal job, and `/root/cert/ip`. SIGKILL or sudden power loss cannot run shell cleanup; the next run cleans recognized stale files. Bootstrap source lives in `/run`, which the OS clears at reboot. The installer does not sweep unrelated system caches or files.
+
 ## Upstream
 
 The installer uses the official [3x-ui v3.10.2 installer](https://github.com/MHSanaei/3x-ui/blob/v3.10.2/README.md).

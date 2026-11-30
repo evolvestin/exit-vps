@@ -32,6 +32,68 @@ if [[ $CHECK -eq 1 ]]; then
   exit 0
 fi
 
+WORK_DIR=/run/exit-vps-installer
+STATE_DIR=/etc/exit-vps
+nginx_stopped=0
+xui_install_started=0
+xui_install_pid=""
+xui_temp_pid=""
+case "$(uname -m)" in
+  x86_64|x64|amd64) XUI_ARCH=amd64 ;;
+  armv8*|armv8|arm64|aarch64) XUI_ARCH=arm64 ;;
+  *) XUI_ARCH="" ;;
+esac
+cleanup_install() {
+  local status=$?
+  trap - EXIT INT TERM
+  if [[ "$xui_install_pid" =~ ^[0-9]+$ ]] && kill -0 "$xui_install_pid" 2>/dev/null; then
+    kill -TERM "$xui_install_pid" 2>/dev/null || true
+    wait "$xui_install_pid" 2>/dev/null || true
+  fi
+  if [[ "$nginx_stopped" == 1 ]]; then
+    systemctl start nginx >/dev/null 2>&1 || true
+  fi
+  if [[ -d "$WORK_DIR" && ! -L "$WORK_DIR" ]]; then
+    rm -f -- "$WORK_DIR/install.sh" "$WORK_DIR/install.log" \
+      "$WORK_DIR/x-ui-ip-certificate.log" "$WORK_DIR/acme-install.log"
+    rmdir -- "$WORK_DIR" 2>/dev/null || true
+  fi
+  rm -f -- "$STATE_DIR/provision.json.tmp" "$STATE_DIR/keys.json.tmp" \
+    "$STATE_DIR/outbound.json.tmp"
+  if [[ "$xui_install_started" == 1 && -n "$XUI_ARCH" ]]; then
+    rm -f -- "/usr/local/x-ui-linux-${XUI_ARCH}.tar.gz" \
+      "/usr/local/x-ui-linux-${XUI_ARCH}.tar.gz.sha256"
+    if [[ "$xui_temp_pid" =~ ^[0-9]+$ ]]; then
+      rm -f -- "/usr/bin/x-ui-temp.${xui_temp_pid}"
+    fi
+  fi
+  exit "$status"
+}
+trap cleanup_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+[[ ! -L "$WORK_DIR" ]] || { echo "ERROR: installer work path is a symlink" >&2; exit 1; }
+install -d -o root -g root -m 700 "$WORK_DIR"
+# Remove only known temporary artifacts left by an interrupted earlier run.
+rm -f -- "$WORK_DIR/install.sh" "$WORK_DIR/install.log" \
+  "$WORK_DIR/x-ui-ip-certificate.log" "$WORK_DIR/acme-install.log"
+rm -f -- "$STATE_DIR/provision.json.tmp" "$STATE_DIR/keys.json.tmp" \
+  "$STATE_DIR/outbound.json.tmp"
+# A SIGKILL cannot run traps. Remove only 3x-ui wrapper artifacts whose PID
+# no longer exists; leave any live updater and its shared archive untouched.
+shopt -s nullglob
+for candidate in /usr/bin/x-ui-temp.*; do
+  candidate_pid="${candidate##*.}"
+  if [[ "$candidate_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$candidate_pid" 2>/dev/null; then
+    rm -f -- "$candidate"
+    if [[ -n "$XUI_ARCH" ]]; then
+      rm -f -- "/usr/local/x-ui-linux-${XUI_ARCH}.tar.gz" \
+        "/usr/local/x-ui-linux-${XUI_ARCH}.tar.gz.sha256"
+    fi
+  fi
+done
+shopt -u nullglob
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 if ! command -v nginx >/dev/null 2>&1; then
@@ -55,8 +117,7 @@ raise SystemExit(0 if version(sys.argv[1]) < version(sys.argv[2]) else 1)
 PY
   }
   install_or_upgrade_xui() {
-    work=/run/exit-vps-installer
-    install -d -m 700 "$work"
+    work="$WORK_DIR"
     installer="$work/install.sh"
     log="$work/install.log"
     curl --fail --silent --show-error --location \
@@ -72,12 +133,18 @@ if text.count(old) != 1:
     raise SystemExit('Pinned installer changed; refusing an unsafe panel bind')
 path.write_text(text.replace(old, 'bind_local="y"', 1))
 PY
-    if ! XUI_SSL_MODE=none XUI_NONINTERACTIVE=1 bash "$installer" "$VERSION" >"$log" 2>&1; then
-      rm -f "$installer" "$log"; rmdir "$work"
+    xui_install_started=1
+    XUI_SSL_MODE=none XUI_NONINTERACTIVE=1 bash "$installer" "$VERSION" >"$log" 2>&1 &
+    xui_install_pid=$!
+    xui_temp_pid="$xui_install_pid"
+    if wait "$xui_install_pid"; then
+      xui_install_pid=""
+    else
+      xui_install_pid=""
       echo "ERROR: official 3x-ui installer failed; sensitive output was discarded" >&2
       exit 1
     fi
-    rm -f "$installer" "$log"; rmdir "$work"
+    rm -f -- "$installer" "$log" "/usr/bin/x-ui-temp.${xui_temp_pid}"
   }
   if [[ ! -x /usr/local/x-ui/x-ui ]]; then
     install_or_upgrade_xui
@@ -156,7 +223,7 @@ ensure_xui_access_file() {
 node_name="$(tr -d '\r\n' < "$NODE_NAME_FILE")"
 [[ -n "$node_name" && "$node_name" =~ ^[A-Za-z0-9._[:space:]-]+$ ]] ||
   { echo "ERROR: node-name.txt must contain a short plain-text name" >&2; exit 1; }
-state=/etc/exit-vps
+state="$STATE_DIR"
 webroot=/var/lib/exit-vps/acme-webroot
 web=/var/www/exit-vps
 install -d -m 700 "$state"
@@ -237,15 +304,9 @@ certificate_is_valid() {
   [[ -n "$certificate_key" && "$certificate_key" == "$private_key" ]]
 }
 if ! certificate_is_valid; then
-  nginx_stopped=0
-  resume_nginx() {
-    if [[ "$nginx_stopped" == 1 ]]; then systemctl start nginx >/dev/null 2>&1 || true; fi
-  }
-  trap resume_nginx EXIT
-  systemctl stop nginx
   nginx_stopped=1
-  install -d -m 700 /run/exit-vps-installer
-  cert_log=/run/exit-vps-installer/x-ui-ip-certificate.log
+  systemctl stop nginx
+  cert_log="$WORK_DIR/x-ui-ip-certificate.log"
   printf '20\n6\ny\ny\n\n\n0\n0\n' | x-ui >"$cert_log" 2>&1 || {
     tail -40 "$cert_log" >&2
     echo "ERROR: 3x-ui built-in IP certificate request failed" >&2
@@ -260,7 +321,6 @@ if ! certificate_is_valid; then
     { echo "ERROR: 3x-ui menu did not confirm certificate issuance" >&2; exit 1; }
   systemctl start nginx
   nginx_stopped=0
-  trap - EXIT
 fi
 ~/.acme.sh/acme.sh --install-cronjob >/dev/null 2>&1
 crontab -l 2>/dev/null | grep -Eq 'acme[.]sh.*--cron' ||
@@ -319,17 +379,16 @@ set -eu
 /usr/bin/systemctl reload nginx
 HOOK
 chmod 755 /usr/local/sbin/exit-vps-cert-deploy
-install -d -m 700 /run/exit-vps-installer
 ~/.acme.sh/acme.sh --install-cert --force -d "$ADDRESS" \
   --key-file "$cert_dir/privkey.pem" --fullchain-file "$cert_dir/fullchain.pem" \
   --reloadcmd /usr/local/sbin/exit-vps-cert-deploy \
-  >/run/exit-vps-installer/acme-install.log 2>&1 || {
-    tail -20 /run/exit-vps-installer/acme-install.log >&2
+  >"$WORK_DIR/acme-install.log" 2>&1 || {
+    tail -20 "$WORK_DIR/acme-install.log" >&2
     echo "ERROR: could not configure Nginx certificate renewal hook" >&2
     exit 1
   }
-grep -qF 'Running reload cmd: /usr/local/sbin/exit-vps-cert-deploy' /run/exit-vps-installer/acme-install.log &&
-  grep -qF 'Reload successful' /run/exit-vps-installer/acme-install.log ||
+grep -qF 'Running reload cmd: /usr/local/sbin/exit-vps-cert-deploy' "$WORK_DIR/acme-install.log" &&
+  grep -qF 'Reload successful' "$WORK_DIR/acme-install.log" ||
   { echo "ERROR: acme.sh did not verify the Nginx certificate deployment hook" >&2; exit 1; }
 
 [[ -x /usr/local/x-ui/x-ui ]] || { echo "ERROR: pinned 3x-ui binary is missing" >&2; exit 1; }
