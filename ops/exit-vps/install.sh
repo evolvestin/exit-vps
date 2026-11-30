@@ -197,13 +197,20 @@ server {
     location / { return 301 https://$host$request_uri; }
 }
 server {
-    listen 127.0.0.1:8443 ssl default_server;
+    listen 127.0.0.1:8443 ssl proxy_protocol default_server;
     server_name _;
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
     ssl_certificate /root/cert/ip/fullchain.pem;
     ssl_certificate_key /root/cert/ip/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     root /var/www/exit-vps;
     error_page 500 /index.html;
+    location = /client-ip {
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        return 200 '{"ip":"$proxy_protocol_addr"}';
+    }
     location = /index.html { internal; }
     location / { return 500; }
 }
@@ -213,12 +220,15 @@ nginx -t
 systemctl reload nginx
 systemctl enable --now nginx
 systemctl is-active --quiet nginx || { echo "ERROR: Nginx is not active" >&2; exit 1; }
-local_page="$(curl --silent --show-error --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
-local_status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
+local_page="$(curl --haproxy-protocol --silent --show-error --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
+local_status="$(curl --haproxy-protocol --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/")"
 [[ "$local_status" == 500 ]] || { echo "ERROR: placeholder must return the Moscow HTTP 500 status" >&2; exit 1; }
 grep -qF "$country" <<<"$local_page" || { echo "ERROR: local fallback page misses the detected country" >&2; exit 1; }
-grep -qF "fetch('https://api.ipify.org?format=json')" <<<"$local_page" ||
-  { echo "ERROR: Moscow placeholder visitor-IP lookup is missing" >&2; exit 1; }
+grep -qF "fetch('/client-ip'" <<<"$local_page" ||
+  { echo "ERROR: placeholder visitor-IP endpoint is missing" >&2; exit 1; }
+local_ip="$(curl --haproxy-protocol --silent --show-error --fail --max-time 8 --resolve "$ADDRESS:8443:127.0.0.1" "https://$ADDRESS:8443/client-ip")"
+python3 -c 'import ipaddress,json,sys; ipaddress.ip_address(json.load(sys.stdin)["ip"])' <<<"$local_ip" ||
+  { echo "ERROR: Nginx visitor-IP endpoint did not return a valid address" >&2; exit 1; }
 
 cat > /usr/local/sbin/exit-vps-cert-deploy <<'HOOK'
 #!/bin/sh

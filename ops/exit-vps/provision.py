@@ -140,7 +140,7 @@ def main():
 
     client = {"id": keys["uuid"], "flow": "", "email": "exit-vps", "enable": True}
     stream = {"network": "tcp", "security": "reality", "realitySettings": {
-        "show": False, "dest": "127.0.0.1:8443", "xver": 0,
+        "show": False, "dest": "127.0.0.1:8443", "xver": 1,
         "serverNames": [""], "privateKey": keys["reality"]["private"],
         "shortIds": [keys["short_id"]], "settings": {
             "publicKey": keys["reality"]["public"], "fingerprint": "chrome",

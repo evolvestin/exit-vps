@@ -82,7 +82,7 @@
                 <span id="cf-footer-item-ip" class="cf-footer-item hidden sm:block sm:mb-1">
                     Your IP:
                     <button type="button" id="cf-footer-ip-reveal" class="cf-footer-ip-reveal-btn">Click to reveal</button>
-                    <span class="hidden" id="cf-footer-ip">1.1.1.1</span>
+                    <span class="hidden" id="cf-footer-ip">Unknown</span>
                     <span class="cf-footer-separator sm:hidden">&bull;</span>
                 </span>
                 <span class="cf-footer-item sm:block sm:mb-1"><span>Performance &amp; security by</span> <a rel="noopener noreferrer" href="https://www.cloudflare.com/" id="brand_link" target="_blank">Cloudflare</a></span>
@@ -118,20 +118,22 @@
             rayIdElement.textContent = generateRayID();
         }
 
-        // --- 3. ПОЛУЧЕНИЕ РЕАЛЬНОГО IP (Добавлено) ---
-        // Используем бесплатный API (ipify)
-        fetch('https://api.ipify.org?format=json')
-            .then(response => response.json())
+        // Получаем адрес клиента, который Xray передал Nginx через PROXY protocol.
+        fetch('/client-ip', {cache: 'no-store'})
+            .then(response => {
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return response.json();
+            })
             .then(data => {
                 var ipElement = document.getElementById('cf-footer-ip');
                 if (ipElement) {
-                    // Заменяем заглушку 1.1.1.1 на реальный IP
-                    ipElement.textContent = data.ip;
+                    ipElement.textContent = data.ip || 'Unknown';
                 }
             })
             .catch(error => {
-                console.error('Не удалось получить IP:', error);
-                // Если API недоступен, останется 1.1.1.1 или можно написать "Unknown"
+                console.error('Не удалось получить IP посетителя:', error);
+                var ipElement = document.getElementById('cf-footer-ip');
+                if (ipElement) ipElement.textContent = 'Unknown';
             });
     });
 </script>

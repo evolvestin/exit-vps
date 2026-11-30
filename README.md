@@ -18,7 +18,7 @@ The only required input is the public IPv4 address. TCP/443 carries VLESS/REALIT
 
 The Xray REALITY inbound forwards ordinary browser TLS to a local Nginx placeholder on `127.0.0.1:8443`, matching the cascade entry node. Nginx redirects HTTP on port 80 to HTTPS; the HTTPS placeholder returns the same HTTP 500 status as Moscow. The installer invokes the built-in “Get SSL for IP Address” workflow in pinned 3x-ui v3.10.2, checks the issued certificate's IP SAN, and configures the 3x-ui-managed acme.sh renewal job with an Nginx reload hook. IP certificates are short-lived (about six days), so the acme.sh cron job is required.
 
-`ops/exit-vps/placeholder.html` is the Moscow Cloudflare-style 500 placeholder template. It retains the visitor-IP lookup through ipify and replaces the location text with the country detected once from the VPS IP during installation. The template does not look up its own country or make any additional location requests.
+`ops/exit-vps/placeholder.html` is the Moscow Cloudflare-style 500 placeholder template. The visitor IP is returned by the local Nginx endpoint from Xray's PROXY-protocol header, so it is the source address that connected to this VPS rather than a separate third-party IP lookup. The location text comes from a one-time country lookup for the VPS IP during installation; the page does not perform geolocation requests.
 
 Edit `node-name.txt` beside `bootstrap.sh` to customize the node label used in installer output; the current value is `cdn-france 2`. The node label is kept out of the original placeholder. The detected country is rendered into the page at install time and stored in `/etc/exit-vps/location.txt`, so rerunning the installer does not repeat the lookup.
 
