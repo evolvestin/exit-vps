@@ -12,6 +12,19 @@ curl -fsSL https://raw.githubusercontent.com/evolvestin/exit-vps/main/bootstrap.
 
 The installer audits the host before changing anything: OS, architecture, RAM/disk, listening TCP/UDP ports, active services, Docker published ports, x-ui/Xray ownership, the subscription listener, Nginx, and certificate-management state. A recognized native 3x-ui installation is reused: versions below v3.10.2 are upgraded in place, while v3.10.2 or newer is kept. If an older interactive installation has no private installer credentials file, the script creates a dedicated root-only, node-sync-scoped API token through the x-ui CLI without changing the panel password. Actual port conflicts and unmanaged Nginx configurations are refused. It never stops unrelated services or containers.
 
+### Existing 3x-ui behavior
+
+- `--check` is read-only. For a recognized installed 3x-ui it reports the detected version and whether the install will upgrade or reuse it; it does not install packages, alter settings, or change services.
+- With no native 3x-ui binary, install the pinned v3.10.2 release. If a native binary is present but its version cannot be read, stop before changing the host.
+- For versions below v3.10.2, run the pinned official installer to upgrade in place. For v3.10.2 or newer, keep the installed version. The existing database and panel settings are preserved by the official upgrade path.
+- A preinstalled x-ui/Xray is not rejected solely because `/etc/exit-vps/provision.json` does not exist. TCP/443 can be reused when the x-ui service is active and Xray owns the listener; the provisioner then checks that the port is not owned by another inbound before adding the managed inbound.
+- If `/etc/x-ui/install-result.env` has no exit-node API token, read panel port/base path from the native CLI and issue a dedicated `node-sync` token named `exit-vps`. Store it in that file with root ownership and mode `0600`; do not reset the panel username/password. The provisioner uses that token for the 3x-ui API.
+- Unmanaged Nginx configurations and actual port conflicts still stop installation. The installer does not take them over.
+
+### Validation status
+
+The published implementation was checked with Bash syntax parsing, Python bytecode compilation for `preflight.py` and `provision.py`, and `git diff --check`. The preinstalled-x-ui upgrade/reuse flow has not yet been exercised end to end on a VPS. No live VPS was changed as part of this code/documentation update.
+
 The only required input is the public IPv4 address. TCP/443 carries VLESS/REALITY. TCP/80 serves ACME HTTP validation and redirects browsers to HTTPS. The hosting provider firewall must allow inbound TCP/80 and TCP/443; the script opens those ports in UFW only if UFW is already active.
 
 ## Browser placeholder and TLS
